@@ -165,12 +165,7 @@ test("embedded AVA aligns with renewals and loads calendar code only when select
     const scriptCount = scripts.size;
     const documentCount = documents.length;
     await page.locator(".app-shell").evaluate((element) => { element.setAttribute("data-persistent-shell", "true"); });
-    if (width === 320) {
-      await page.getByRole("button", { name: "更多", exact: true }).click();
-      await page.getByRole("dialog", { name: "全部功能", exact: true }).getByRole("button", { name: "AVA日历", exact: true }).click();
-    } else {
-      await page.locator("#primary-navigation").getByRole("button", { name: "AVA日历", exact: true }).click();
-    }
+    await page.goto("/#section=ava-calendar");
     await expect(page).toHaveURL(/\/#section=ava-calendar$/);
     await expect(page.locator("#main-content h1")).toHaveText("AVA日历");
     await expect(page.locator(".fc")).toHaveCount(1);
@@ -199,18 +194,17 @@ test("teacher discovers the live calendar and returns to the existing monthly su
   await fixture(page, calendarDto(), { user: "Amelia Brown", role: "teacher" }, "en-AU");
   await page.goto("/");
   const nav = page.locator("#primary-navigation");
-  const entry = nav.getByRole("button", { name: /AVA(?:日历| calendar)/ });
-  await expect(entry).toHaveAttribute("aria-label", /AVA(?:日历| calendar)/);
+  await expect(nav.getByRole("button", { name: /AVA(?:日历| calendar)/ })).toHaveCount(0);
   await page.locator(".app-shell").evaluate((element) => { element.setAttribute("data-persistent-shell", "true"); });
-  await entry.click();
+  await page.goto("/#section=ava-calendar");
   await expect(page).toHaveURL(/\/#section=ava-calendar$/);
-  await expect(entry).toHaveAttribute("aria-current", "page");
+  await expect(nav.getByRole("button", { name: /AVA(?:日历| calendar)/ })).toHaveCount(0);
   await expect(page.locator(".app-shell[data-persistent-shell='true'] .topbar")).toBeVisible();
   await expect(page.locator("#main-content h1")).toHaveText(/AVA(?:日历| calendar)/);
   await expect(page.getByRole("main")).toHaveCount(1);
   await expect(page.locator(".fc")).toHaveCount(1);
   await page.screenshot({ path: info.outputPath("teacher-live-calendar-desktop.png"), fullPage: true });
-  await nav.getByRole("button", { name: /^(?:工作台|Workspace)$/ }).click();
+  await page.goto("/#section=dashboard");
   const submitAvailability = page.getByRole("button", { name: /提交月度 AVA|Submit availability/ });
   await expect(submitAvailability).toBeVisible();
   await submitAvailability.click();
@@ -220,12 +214,9 @@ test("teacher discovers the live calendar and returns to the existing monthly su
   await expect(submission.getByRole("button", { name: "提交教务审核", exact: true })).toBeVisible();
   await submission.getByRole("button", { name: /取消|Cancel/, exact: true }).click();
   await page.setViewportSize({ width: 320, height: 568 });
-  await page.getByRole("button", { name: /更多|More/ }).click();
-  const drawer = page.getByRole("dialog", { name: /全部功能|All functions/ });
-  await expect(drawer.getByRole("button", { name: /AVA(?:日历| calendar)/ })).toBeVisible();
-  await drawer.getByRole("button", { name: /AVA(?:日历| calendar)/ }).click();
+  await expect(nav.getByRole("button", { name: /AVA(?:日历| calendar)/ })).toHaveCount(0);
+  await page.goto("/#section=ava-calendar");
   await expect(page).toHaveURL(/\/#section=ava-calendar(?:&|$)/);
-  await expect(drawer).not.toBeVisible();
   await expect(page.locator(".app-shell[data-persistent-shell='true'] .topbar")).toBeVisible();
   await expect(page.locator(".fc")).toHaveCount(1);
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
@@ -243,13 +234,12 @@ test("administrator discovers live AVA and returns to the existing pending-revie
   } }));
   await page.goto("/");
   const nav = page.locator("#primary-navigation");
-  const entry = nav.getByRole("button", { name: /AVA(?:日历| calendar)/ });
-  await expect(entry).toHaveAttribute("aria-label", /AVA(?:日历| calendar)/);
-  await entry.click();
+  await expect(nav.getByRole("button", { name: /AVA(?:日历| calendar)/ })).toHaveCount(0);
+  await page.goto("/#section=ava-calendar");
   await expect(page).toHaveURL(/\/#section=ava-calendar$/);
   await expect(page.locator(".fc")).toHaveCount(1);
-  await nav.getByRole("button", { name: /^(?:工作台|Workspace)$/ }).click();
-  await page.getByRole("navigation", { name: "主要导航" }).getByRole("button", { name: /老师资源|Teachers/ }).click();
+  await page.goto("/#section=dashboard");
+  await page.goto("/#section=teachers");
   const availability = page.getByRole("region", { name: "Amelia Brown 月度 AVA" });
   await expect(availability.getByRole("heading", { name: "待审核提交" })).toBeVisible();
   await expect(availability.getByRole("button", { name: "通过", exact: true })).toBeVisible();
@@ -785,7 +775,7 @@ test("live reads never persist private DTOs or mutate the API and unmount cancel
   expect(await page.evaluate(() => Reflect.get(window, "syntheticStorageWrites"))).toBe(0);
   expect(methods.every((method) => method === "GET")).toBe(true);
   const before = reads;
-  await page.locator("#primary-navigation").getByRole("button", { name: /^(?:工作台|Workspace)$/ }).click();
+  await page.goto("/#section=dashboard");
   await expect(page.locator(".fc")).toHaveCount(0);
   await page.clock.fastForward(120000);
   expect(reads).toBe(before);
