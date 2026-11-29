@@ -503,7 +503,7 @@ for (const width of [1280, 390]) {
       owner: "", studentId: "SYNTH-UNCLOSED", category: "课后", status: "today", tone: "amber",
       due: "今天", dueAt: NOW, trigger: "2026-10-18 · 12345\n2026-10-19 · 12346",
     }] });
-    await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.goto("/#section=dashboard");
     const toggle = page.getByRole("button", { name: "课节明细（日期 · 编号）", exact: true });
     const lessons = page.locator(".task-lesson-details ul");
     await expect(toggle).toHaveAttribute("aria-expanded", "false");

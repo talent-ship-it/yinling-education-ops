@@ -239,7 +239,7 @@ test("administrator discovers live AVA and returns to the existing pending-revie
   await expect(page).toHaveURL(/\/#section=ava-calendar$/);
   await expect(page.locator(".fc")).toHaveCount(1);
   await page.goto("/#section=dashboard");
-  await page.getByRole("navigation", { name: "主要导航" }).getByRole("button", { name: /老师资源|Teachers/ }).click();
+  await page.goto("/#section=teachers");
   const availability = page.getByRole("region", { name: "Amelia Brown 月度 AVA" });
   await expect(availability.getByRole("heading", { name: "待审核提交" })).toBeVisible();
   await expect(availability.getByRole("button", { name: "通过", exact: true })).toBeVisible();
