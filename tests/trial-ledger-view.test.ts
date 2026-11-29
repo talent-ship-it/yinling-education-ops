@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { LP_WORKFLOW_TYPES } from "../lib/lp-workflows";
+
 import {
   defaultTrialLedgerViewState,
   filterAndSortTrialLedgerRows,
@@ -9,6 +11,8 @@ import {
   trialLedgerViewHasFilters,
   trialLedgerViewStats,
   trialLedgerViewStorageKey,
+  trialLedgerRequestTime,
+  trialFollowUpStatus,
   type TrialLedgerViewRow,
 } from "../lib/trial-ledger-view";
 
@@ -61,6 +65,15 @@ const rows: TrialLedgerViewRow[] = [{
   paid: false,
   note: "waiting schedule",
 }];
+
+test("reads explicit handover fields before the legacy request timestamp and preserves missing dates", () => {
+  const fields = { requestSentAt: "2026-10-24T02:00:00.000Z" };
+  assert.equal(trialLedgerRequestTime({ fields, requestedAt: "2026-10-27T02:00:00.000Z" }), fields.requestSentAt);
+  assert.equal(trialLedgerRequestTime({ fields, trialIntake: { requestSentAt: "2026-10-24T01:00:00.000Z" } }), "2026-10-24T01:00:00.000Z");
+  assert.equal(trialLedgerRequestTime({ requestedAt: "2026-10-24T03:00:00.000Z" }), "2026-10-24T03:00:00.000Z");
+  assert.equal(trialLedgerRequestTime({ fields: { requestSentAt: "invalid" } }), "");
+  assert.equal(trialLedgerRequestTime({}), "");
+});
 
 test("keeps trial ledger browser filters actor-scoped and rejects malformed storage", () => {
   assert.notEqual(trialLedgerViewStorageKey("Ella"), trialLedgerViewStorageKey("Tiffany"));
@@ -160,4 +173,112 @@ test("removes the duplicate Tara option while retaining Tara龙 and both names�
   assert.deepEqual(filterAndSortTrialLedgerRows(source, { ...state, planner: "Other Planner" }), [other]);
   assert.equal(filterAndSortTrialLedgerRows(source, state).length, source.length);
   assert.deepEqual(source, original);
+});
+
+test("restores and filters cancelled and NIL statuses without changing resolved trial rates", () => {
+  const added = ["被家长取消", "NIL"].map((resultStatus, index) => ({
+    ...rows[0]!, id: `LP-NEW-${index}`, resultStatus,
+  }));
+  const source = [...rows, ...added];
+  for (const row of added) {
+    const state = parseTrialLedgerViewState(JSON.stringify({
+      ...defaultTrialLedgerViewState(), resultStatus: row.resultStatus,
+    }));
+    assert.equal(state.resultStatus, row.resultStatus);
+    assert.deepEqual(filterAndSortTrialLedgerRows(source, state), [row]);
+  }
+  const stats = trialLedgerViewStats(source);
+  assert.equal(stats.total, 5);
+  assert.equal(stats.byStatus["被家长取消"], 1);
+  assert.equal(stats.byStatus.NIL, 1);
+  assert.equal(stats.resolved, 2);
+  assert.equal(stats.successRate, 50);
+});
+
+test("filters every handover workflow type and restores non-trial business outcomes", () => {
+  const source = LP_WORKFLOW_TYPES.map((workflowType, index) => ({
+    ...rows[0]!, id: `LP-TYPE-${index}`, workflowType,
+    resultStatus: workflowType === "试听 LP" || workflowType === "换老师试听" ? "试听成功" : "已完成",
+  }));
+  for (const row of source) {
+    const state = parseTrialLedgerViewState(JSON.stringify({ ...defaultTrialLedgerViewState(), workflowType: row.workflowType }));
+    assert.deepEqual(filterAndSortTrialLedgerRows(source, state), [row]);
+  }
+  for (const resultStatus of ["已完成", "已取消"]) {
+    assert.equal(parseTrialLedgerViewState({ resultStatus }).resultStatus, resultStatus);
+  }
+  const completed = filterAndSortTrialLedgerRows(source, { ...defaultTrialLedgerViewState(), resultStatus: "已完成" });
+  assert.equal(completed.length, 5);
+  assert.ok(completed.every((row) => row.resultStatus === "已完成"));
+});
+
+test("non-trial handovers never count as unpaid trials or affect trial success rates", () => {
+  const handovers = [
+    { ...rows[0]!, id: "LP-NEW", workflowType: "老师新 LP", resultStatus: "已完成", paid: false },
+    { ...rows[0]!, id: "LP-LEGACY", workflowType: "代课 LP", resultStatus: "试听成功", paid: false },
+  ];
+  const source = [...rows, ...handovers];
+  assert.deepEqual(filterAndSortTrialLedgerRows(source, { ...defaultTrialLedgerViewState(), paid: "unpaid" }).map((row) => row.id), ["LP-3", "LP-2"]);
+  const stats = trialLedgerViewStats(source);
+  assert.equal(stats.total, 5);
+  assert.equal(stats.byStatus["已完成"], 1);
+  assert.equal(stats.successful, 1);
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.successRate, 50);
+  assert.equal(trialLedgerViewStats(handovers).successRate, null);
+});
+
+
+test("filters authoritative schedule matches independently of manually entered times", () => {
+  const source = [
+    { ...rows[0]!, scheduleMatched: false },
+    { ...rows[1]!, scheduleMatched: true },
+    { ...rows[2]!, scheduleMatched: false },
+    { ...rows[0]!, id: "non-trial", workflowType: "老师 LP 修改", scheduleMatched: false },
+  ];
+  const state = defaultTrialLedgerViewState();
+  assert.deepEqual(filterAndSortTrialLedgerRows(source, { ...state, scheduleMatch: "matched" }).map((row) => row.id), ["LP-2"]);
+  assert.deepEqual(filterAndSortTrialLedgerRows(source, { ...state, scheduleMatch: "unmatched" }).map((row) => row.id), ["LP-3", "LP-1"]);
+});
+
+test("filters exact Beijing request minutes, including the selected ending minute", () => {
+  const source = [
+    { ...rows[0]!, id: "before", requestedAt: "2026-10-24T01:59:59.999Z" },
+    { ...rows[0]!, id: "inside", requestedAt: "2026-10-24T02:00:00.000Z" },
+    { ...rows[0]!, id: "last", requestedAt: "2026-10-24T02:30:59.999Z" },
+    { ...rows[0]!, id: "after", requestedAt: "2026-10-24T02:31:00.000Z" },
+    { ...rows[0]!, id: "missing", requestedAt: "" },
+  ];
+  assert.deepEqual(filterAndSortTrialLedgerRows(source, {
+    ...defaultTrialLedgerViewState(), requestedFrom: "2026-10-24T10:00", requestedTo: "2026-10-24T10:30",
+  }).map((row) => row.id), ["last", "inside"]);
+  assert.equal(parseTrialLedgerViewState({ requestedFrom: "2026-02-30T10:00" }).requestedFrom, "");
+});
+
+test("combines handover text and follow-up states without misclassifying missing intake", () => {
+  const source = [
+    { ...rows[0]!, parentFollowUp: "required" as const, preparationFollowUp: "completed" as const, handoverText: "Synthetic algebra confidence" },
+    { ...rows[1]!, parentFollowUp: "not_required" as const, preparationFollowUp: "not_required" as const },
+    { ...rows[2]!, parentFollowUp: "unknown" as const, preparationFollowUp: "unknown" as const },
+  ];
+  assert.deepEqual(filterAndSortTrialLedgerRows(source, {
+    ...defaultTrialLedgerViewState(), query: "algebra", parentFollowUp: "required", preparationFollowUp: "completed",
+  }).map((row) => row.id), ["LP-1"]);
+  assert.deepEqual(filterAndSortTrialLedgerRows(source, { ...defaultTrialLedgerViewState(), parentFollowUp: "not_required" }).map((row) => row.id), ["LP-2"]);
+});
+
+test("derives follow-up completion from every required action on the same request", () => {
+  const task = (id: string, ruleKey: string, status = "done", anchorBookingId = "LP-1") => ({
+    id, title: id, ruleKey, status, anchorBookingId, owner: "Ella", studentId: "STU-1", due: "", tone: "blue", category: "LP", trigger: "",
+  } as import("../lib/ops-tasks").OpsTask);
+  const input = { lpItemId: "LP-1", required: true, ruleKeys: ["send", "receive"] };
+  assert.equal(trialFollowUpStatus({ ...input, tasks: [task("send", "send")] }), "required");
+  assert.equal(trialFollowUpStatus({ ...input, tasks: [task("send", "send"), task("other", "receive", "done", "LP-2")] }), "required");
+  const tasks = [task("send", "send"), task("receive", "receive")];
+  assert.equal(trialFollowUpStatus({ ...input, tasks }), "completed");
+  assert.equal(trialFollowUpStatus({ ...input, tasks: [tasks[0]!, { ...tasks[1]!, completionOutcome: "cannot_do" }] }), "required");
+  assert.equal(trialFollowUpStatus({ ...input, tasks: [tasks[0]!, { ...tasks[1]!, status: "today" }] }), "required");
+  assert.equal(trialFollowUpStatus({ ...input, required: false, tasks: [] }), "not_required");
+  assert.equal(trialFollowUpStatus({ ...input, required: undefined, tasks: [] }), "unknown");
+  assert.equal(trialFollowUpStatus({ ...input, tasks: tasks.map((task) => ({ ...task, anchorBookingId: "JWB:event", requestAnchorBookingId: "LP-1" })) }), "completed");
 });

@@ -132,9 +132,9 @@ test("binds demo identities to profiles and protects Admin payroll access", asyn
   assert.match(client, /initialOperator/);
   assert.match(client, /isAdminSession/);
   assert.match(client, /DEMO_LIMITED_ADMIN_USER/);
-  assert.match(client, /canUseAdminScope \? Array\.from\(new Set\(\[sessionOperator, DEMO_LIMITED_ADMIN_USER, \.\.\.DEMO_STAFF_USERS/);
-  assert.match(client, /\.\.\.recordTeachers\.map\(\(teacher\) => teacher\.name\)/);
-  assert.match(client, /!canUseAdminScope && operator !== sessionOperator/);
+  assert.match(client, /const currentOperator = sessionOperator/);
+  assert.match(client, /canSwitchIdentity && .*<AccountIdentityPicker user=\{currentOperator\} role=\{initialRole\}/);
+  assert.doesNotMatch(client, /function switchOperator|const operatorOptions =|setOperator\(/);
   assert.match(client, /operator === "Nixon" \? "Admin" : operator/);
   assert.match(client, /operatorLabel\(entry\.actor\)/);
   assert.match(client, /const canViewPayroll = isFullAdminSession && currentOperator === "Nixon"/);
@@ -298,7 +298,7 @@ test("retains core operations workflows and responsive UI", async () => {
   assert.match(client, /onConfirm: async \(\) => \{\s*await writeBookingCapacityMutation\(\{ action: "delete", bookingId: booking\.id \}\)/);
   assert.match(client, /kind !== "代课" && firstTeacherStudentBooking/);
   assert.match(client, /<ToDoList tasks=\{visibleTasks\}/);
-  assert.match(toDoList, /TO_DO_FILTERS = \["all", "today", "试听", "排课", "LP", "考试", "续课", "请假代课"\]/);
+  assert.match(toDoList, /TO_DO_FILTERS = \["all", "today", "overdue", "parent-follow-up", "preparation", "试听", "排课", "LP", "考试", "续课", "请假代课"\]/);
   assert.match(toDoList, /title="今日到期"/);
   assert.match(toDoList, /title="已逾期"/);
   assert.match(toDoList, /sortTasksByDueAt/);
@@ -601,7 +601,7 @@ test("covers current scheduling, LP, AVA and student record changes", async () =
     "学生直报（无试听）",
     "学生报名交接",
   ]) assert.match(lpWorkflows, new RegExp(workflowType));
-  assert.match(lpWorkflows, /LP_STAGES = \["待资料", "写作中", "待审核", "需修改", "已发老师", "待备课确认", "完成"\]/);
+  assert.match(lpWorkflows, /LP_STAGES = \["待资料", "写作中", "待审核", "需修改", "已发老师", "待备课确认", "备课完成", "完成"\]/);
   assert.match(lpWorkflows, /export function reviseLpWorkflow/);
   assert.match(lpWorkflows, /export function changeLpStage/);
   assert.match(lpFields, /export function parseLpWorkflowFormData/);
@@ -673,7 +673,9 @@ test("covers current scheduling, LP, AVA and student record changes", async () =
   assert.match(client, /type="submit" disabled=\{confirmBusy\}>\{confirmBusy/);
   assert.match(client, /actionLabel: undo \? translateInterfaceText\("撤销", displayPreferences\.language\)/);
   assert.match(client, /current\?\.id === toastId/);
-  assert.match(client, /<h2>\{stage\}<\/h2>/);
+  assert.match(client, /aria-label=\{`\$\{item.title\} 当前阶段`\}/);
+  assert.match(client, /\{stageControls\(item, true\)\}/);
+  assert.doesNotMatch(client, /<section className="kanban-board">/);
   assert.match(css, /\.kanban-board header h2 \{ font:inherit; margin:0; \}/);
   assert.match(client, /window\.matchMedia\("\(min-width: 761px\) and \(pointer: fine\)"\)/);
   assert.doesNotMatch(client, /id="password"[^>]*autoFocus/);

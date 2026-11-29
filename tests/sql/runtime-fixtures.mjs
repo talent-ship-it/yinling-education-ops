@@ -1,4 +1,177 @@
+const wecomLpBusinessSetupSteps = [
+  { kind: "sql", file: "tests/sql/wecom-lp-business-handover-setup.sql" },
+  { kind: "sql-fragment", file: "supabase/migrations/20261019000100_wecom_safe_guardian_identity.sql",
+    start: "create or replace function internal.wecom_guardian_identity_label(p_value text)",
+    end: "do $wecom_guardian_identity_patch$" },
+  { kind: "sql", file: "supabase/migrations/20261020104800_wecom_lp_handover_time_range.sql" },
+  { kind: "sql-fragment", file: "tests/sql/wecom-handover-schedule-run-metadata-runtime.sql",
+    start: "alter table internal.jiaowubao_open_api_schedule_snapshot_ingest_runs disable trigger guard_jiaowubao_open_api_schedule_snapshot_run;\nupdate internal.jiaowubao_open_api_schedule_snapshot_ingest_runs r set canonical_rows_sha256=(",
+    end: "create temporary table fixture_metadata_before as" },
+  { kind: "sql", file: "tests/sql/wecom-lp-business-metadata-setup.sql" },
+  { kind: "sql", file: "supabase/migrations/20261021130241_lp_business_handover_types.sql" },
+  { kind: "sql", file: "tests/sql/wecom-repeat-trial-upgrade-setup.sql" },
+  { kind: "sql", file: "supabase/migrations/20261022064824_classify_repeat_trials.sql" },
+  { kind: "sql", file: "supabase/migrations/20261025212941_wecom_quoted_handover_identity.sql" },
+];
+
 export const sqlRuntimeFixtures = Object.freeze([
+  { id: "wecom-handover-tasks", source: "tests/sql/wecom-handover-tasks-runtime.sql", steps: [
+    ...wecomLpBusinessSetupSteps,
+    { kind: "sql", file: "supabase/migrations/20261028083500_wecom_lp_latest_repost.sql" },
+    { kind: "sql", file: "supabase/migrations/20261028110954_wecom_lp_repost_identity_prefilter.sql" },
+    { kind: "sql", file: "supabase/migrations/20261028114403_wecom_lp_nonretryable_conflicts.sql" },
+    { kind: "sql", file: "supabase/migrations/20261028160000_wecom_handover_tasks.sql" },
+    { kind: "sql", file: "tests/sql/wecom-handover-tasks-runtime.sql" },
+    { kind: "typescript", file: "tests/sql/wecom-handover-task-payload.ts", databaseArgument: true },
+  ] },
+  { id: "wecom-lp-latest-repost", source: "tests/sql/wecom-lp-latest-repost-runtime.sql", steps: [
+    ...wecomLpBusinessSetupSteps,
+    { kind: "sql", file: "supabase/migrations/20261028083500_wecom_lp_latest_repost.sql" },
+    { kind: "sql", file: "supabase/migrations/20261028110954_wecom_lp_repost_identity_prefilter.sql" },
+    { kind: "sql", file: "supabase/migrations/20261028114403_wecom_lp_nonretryable_conflicts.sql" },
+    { kind: "sql", file: "tests/sql/wecom-lp-latest-repost-runtime.sql" },
+    { kind: "python", file: "tests/sql/wecom-lp-latest-repost-concurrency.py" },
+  ] },
+  { id: "wecom-lp-latest-repost-batch", source: "tests/sql/wecom-lp-latest-repost-batch-runtime.py", steps: [
+    { kind: "python", file: "tests/sql/wecom-lp-latest-repost-batch-runtime.py" },
+  ] },
+  { id: "wecom-lp-repost-prefilter", source: "tests/sql/wecom-lp-repost-prefilter-runtime.sql", steps: [
+    ...wecomLpBusinessSetupSteps,
+    { kind: "sql", file: "supabase/migrations/20261028083500_wecom_lp_latest_repost.sql" },
+    { kind: "sql", file: "supabase/migrations/20261028110954_wecom_lp_repost_identity_prefilter.sql" },
+    { kind: "sql", file: "tests/sql/wecom-lp-repost-prefilter-runtime.sql" },
+  ] },
+  { id: "jiaowubao-schedule-mapping-catalog", source: "tests/sql/jiaowubao-schedule-mapping-catalog-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/jiaowubao-schedule-mapping-catalog-runtime.sql" },
+  ] },
+  { id: "unclosed-lesson-scheduler-activation", source: "tests/sql/unclosed-lesson-scheduler-activation-runtime.py", steps: [
+    { kind: "python", file: "tests/sql/unclosed-lesson-scheduler-activation-runtime.py" },
+  ] },
+  { id: "jiaowubao-unclosed-lessons", source: "tests/sql/jiaowubao-unclosed-lessons-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/jiaowubao-unclosed-lessons-runtime.sql" },
+  ] },
+  { id: "tencent-lp-source-bidirectional", source: "tests/sql/tencent-lp-source-bidirectional-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/tencent-lp-source-bidirectional-runtime.sql" },
+  ] },
+  { id: "wecom-quoted-identity", source: "tests/sql/wecom-quoted-identity-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-quoted-identity-setup.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20261020091722_wecom_lp_draft_confirmation.sql",
+      start: "create table internal.wecom_lp_confirmations (", end: "create function public.read_wecom_lp_draft(" },
+    { kind: "sql", file: "tests/sql/wecom-quoted-identity-draft-setup.sql" },
+    { kind: "sql", file: "supabase/migrations/20261025212941_wecom_quoted_handover_identity.sql" },
+    { kind: "sql", file: "tests/sql/wecom-quoted-identity-runtime.sql" },
+  ] },
+  { id: "trial-follow-up-and-lp-finalized", source: "tests/sql/trial-follow-up-and-lp-finalized-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/trial-follow-up-and-lp-finalized-runtime.sql" },
+  ] },
+  { id: "lp-business-scheduler", source: "tests/sql/lp-business-scheduler-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/lp-business-scheduler-setup.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260819101800_enforce_task_canonical_deadlines.sql",
+      start: "set local lock_timeout = '1s';", end: "-- Replace the 191008 writer so a manual thaw is one transaction spanning the" },
+    { kind: "sql", file: "supabase/migrations/20261021130242_lp_business_scheduler_teacher_versions.sql" },
+    { kind: "sql", file: "tests/sql/lp-business-scheduler-runtime.sql" },
+  ] },
+  { id: "wecom-lp-business-handover", source: "tests/sql/wecom-lp-business-handover-runtime.sql", steps: [
+    ...wecomLpBusinessSetupSteps,
+    { kind: "sql", file: "tests/sql/wecom-lp-business-handover-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-workflow-batch", source: "tests/sql/wecom-handover-schedule-workflow-batch-runtime.ts", steps: [
+    { kind: "sql", file: "tests/sql/wecom-lp-business-handover-setup.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20261019000100_wecom_safe_guardian_identity.sql",
+      start: "create or replace function internal.wecom_guardian_identity_label(p_value text)",
+      end: "do $wecom_guardian_identity_patch$" },
+    { kind: "sql", file: "supabase/migrations/20261020104800_wecom_lp_handover_time_range.sql" },
+    { kind: "sql-fragment", file: "tests/sql/wecom-handover-schedule-run-metadata-runtime.sql",
+      start: "alter table internal.jiaowubao_open_api_schedule_snapshot_ingest_runs disable trigger guard_jiaowubao_open_api_schedule_snapshot_run;\nupdate internal.jiaowubao_open_api_schedule_snapshot_ingest_runs r set canonical_rows_sha256=(",
+      end: "create temporary table fixture_metadata_before as" },
+    { kind: "sql", file: "tests/sql/wecom-lp-business-metadata-setup.sql" },
+    { kind: "sql", file: "supabase/migrations/20261021130241_lp_business_handover_types.sql" },
+    { kind: "sql", file: "supabase/migrations/20261022064824_classify_repeat_trials.sql" },
+    { kind: "typescript", file: "tests/sql/wecom-handover-schedule-workflow-batch-runtime.ts", databaseArgument: true },
+  ] },
+  { id: "wecom-handover-schedule-run-metadata", source: "tests/sql/wecom-handover-schedule-run-metadata-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-run-metadata-runtime.sql" },
+    { kind: "python", file: "tests/sql/wecom-handover-schedule-run-metadata-concurrency.py" },
+  ] },
+  { id: "wecom-handover-schedule-history-anti", source: "tests/sql/wecom-handover-schedule-history-anti-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-history-anti-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-title", source: "tests/sql/wecom-handover-schedule-title-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-title-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-algorithm", source: "tests/sql/wecom-handover-schedule-algorithm-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-algorithm-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-history-retained", source: "tests/sql/wecom-handover-schedule-history-retained-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-history-retained-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-history-batch", source: "tests/sql/wecom-handover-schedule-history-batch-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-history-batch-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-history-scale", source: "tests/sql/wecom-handover-schedule-history-scale-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-history-scale-runtime.sql" },
+  ] },
+  { id: "trial-ledger-result-statuses", source: "tests/sql/trial-ledger-result-statuses-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/trial-ledger-result-statuses-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-history-cache", source: "tests/sql/wecom-handover-schedule-history-cache-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-history-cache-runtime.sql" },
+  ] },
+  { id: "wecom-handover-schedule-evidence-concurrency", source: "tests/sql/wecom-handover-schedule-evidence-concurrency-runtime.py", steps: [
+    { kind: "python", file: "tests/sql/wecom-handover-schedule-evidence-concurrency-runtime.py" },
+  ] },
+  { id: "wecom-handover-schedule-evidence", source: "tests/sql/wecom-handover-schedule-evidence-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-handover-schedule-evidence-runtime.sql" },
+  ] },
+  { id: "trial-handover-enrichment-concurrency", source: "tests/sql/trial-handover-enrichment-concurrency-runtime.py", steps: [
+    { kind: "python", file: "tests/sql/trial-handover-enrichment-concurrency-runtime.py" },
+  ] },
+  { id: "trial-handover-enrichment", source: "tests/sql/trial-handover-enrichment-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/trial-handover-enrichment-runtime.sql" },
+  ] },
+  { id: "trial-screenshot-confirmation-concurrency", source: "tests/sql/trial-screenshot-confirmation-concurrency-runtime.py", steps: [
+    { kind: "python", file: "tests/sql/trial-screenshot-confirmation-concurrency-runtime.py" },
+  ] },
+  { id: "trial-screenshot-confirmation", source: "tests/sql/trial-screenshot-confirmation-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/trial-screenshot-confirmation-runtime.sql" },
+  ] },
+  { id: "wecom-lp-handover-time-range", source: "tests/sql/wecom-lp-handover-time-range-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-lp-handover-time-range-runtime.sql" },
+  ] },
+  { id: "wecom-lp-draft-concurrency", source: "tests/sql/wecom-lp-draft-concurrency-runtime.py", steps: [
+    { kind: "python", file: "tests/sql/wecom-lp-draft-concurrency-runtime.py" },
+  ] },
+  { id: "wecom-lp-draft", source: "tests/sql/wecom-lp-draft-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-lp-draft-runtime.sql" },
+  ] },
+  { id: "account-impersonation", source: "tests/sql/account-impersonation-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/classroom-materials-setup.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000400_app_account_credentials.sql",
+      start: "create table if not exists internal.app_account_credentials (",
+      end: "create table if not exists internal.app_account_credential_commands (" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000700_account_lifecycle.sql",
+      start: "create table if not exists internal.app_accounts (",
+      end: "-- Existing independent credentials are bridged by their already-stable" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000700_account_lifecycle.sql",
+      start: "create table if not exists internal.app_account_sessions (",
+      end: "alter table internal.app_accounts enable row level security;" },
+    { kind: "sql", file: "tests/sql/account-impersonation-setup.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000700_account_lifecycle.sql",
+      start: "create or replace function internal.app_account_default_permissions(p_account_role text)",
+      end: "-- Stable, secret-gated directory read.  No credential material is selected." },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000700_account_lifecycle.sql",
+      start: "create or replace function public.create_account_session(",
+      end: "create or replace function public.read_account_sessions(" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000900_account_lifecycle_security_hardening.sql",
+      start: "create or replace function public.create_account_session(",
+      end: "-- MFA self-service mutations use an existing v5 server session as a second" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260827000900_account_lifecycle_security_hardening.sql",
+      start: "create or replace function public.read_account_session(",
+      end: "-- Logout uses the opaque v5 token as a narrow capability for its exact ledger" },
+    { kind: "sql", file: "supabase/migrations/20261030010000_account_impersonation_sessions.sql" },
+    { kind: "sql", file: "tests/sql/account-impersonation-runtime.sql" },
+    { kind: "python", file: "tests/sql/account-impersonation-concurrency.py" },
+  ] },
   { id: "classroom-materials", source: "tests/sql/classroom-materials-runtime.sql", steps: [
     { kind: "sql", file: "tests/sql/classroom-materials-setup.sql" },
     { kind: "sql-fragment", file: "supabase/migrations/20260827000700_account_lifecycle.sql",
@@ -56,6 +229,7 @@ export const sqlRuntimeFixtures = Object.freeze([
     { kind: "sql", file: "supabase/migrations/20260905000100_resume_blocked_jiaowubao_completed_lesson_members.sql" },
     { kind: "sql", file: "supabase/migrations/20261001000200_completed_hour_review_evidence.sql" },
     { kind: "sql", file: "supabase/migrations/20261007000200_monthly_hours_automatic_refresh.sql" },
+    { kind: "sql", file: "supabase/migrations/20261125000100_prioritize_current_completed_lessons.sql" },
     { kind: "sql", file: "tests/sql/monthly-hours-automatic-refresh-runtime.sql" },
   ] },
   { id: "jiaowubao-authority-projection-performance", source: "tests/sql/jiaowubao-authority-projection-performance-runtime.sql", steps: [
@@ -193,6 +367,26 @@ export const sqlRuntimeFixtures = Object.freeze([
   ] },
   { id: "wecom-receiver-health", source: "tests/sql/wecom-receiver-health-runtime.sql", steps: [
     { kind: "sql", file: "tests/sql/wecom-receiver-health-runtime.sql" },
+  ] },
+  { id: "wecom-handover-identity-repair", source: "tests/sql/wecom-handover-identity-repair-runtime.sql", steps: [
+    { kind: "sql", file: "tests/sql/wecom-trial-handover-safe-identity-setup.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260722225324_enable_shared_ops_workspace.sql",
+      start: "create schema if not exists internal;", end: "create table if not exists public.ops_source_snapshots (" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260722225324_enable_shared_ops_workspace.sql",
+      start: "create or replace function internal.verify_ops_secret(p_secret text)",
+      end: "create or replace function public.get_ops_state(" },
+    { kind: "sql-fragment", file: "supabase/migrations/20260813013935_operational_atomic_contracts.sql",
+      start: "create table if not exists internal.operational_contract_audit (",
+      end: "create table if not exists internal.lesson_attendance_evidence (" },
+    { kind: "sql", file: "supabase/migrations/20260901000100_wecom_archive_ingestion.sql" },
+    { kind: "sql", file: "supabase/migrations/20260910093517_wecom_bot_auto_match.sql" },
+    { kind: "sql", file: "supabase/migrations/20260914000300_wecom_batch_lock_order.sql" },
+    { kind: "sql", file: "supabase/migrations/20260915000200_wecom_name_format_matching.sql" },
+    { kind: "sql", file: "supabase/migrations/20260915000300_wecom_trial_handover_identity.sql" },
+    { kind: "sql", file: "supabase/migrations/20260915000400_wecom_trial_handover_tolerant_identity.sql" },
+    { kind: "sql-fragment", file: "supabase/migrations/20261020091722_wecom_lp_draft_confirmation.sql",
+      start: "create table internal.wecom_lp_confirmations (", end: "create function public.read_wecom_lp_draft(" },
+    { kind: "sql", file: "tests/sql/wecom-handover-identity-repair-runtime.sql" },
   ] },
   { id: "wecom-trial-handover-identity", source: "tests/sql/wecom-trial-handover-identity-runtime.sql", steps: [
     { kind: "sql", file: "tests/sql/wecom-trial-handover-identity-runtime.sql" },

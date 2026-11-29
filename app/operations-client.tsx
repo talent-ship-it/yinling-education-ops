@@ -1,4 +1,5 @@
 "use client";
+import { AccountIdentityPicker, ReturnAdministratorButton, switchAccountIdentity } from "./account-identity-picker";
 
 import type { ClassroomAttendance } from "@/lib/classroom-attendance";
 import { dateTimeFormat } from "@/lib/date-time-format";
@@ -9,6 +10,7 @@ import { createSharedStatePoller } from "@/lib/shared-state-poller";
 
 import { isLessonDuration } from "../lib/lesson-duration";
 import { LessonDurationInput } from "./lesson-duration-input";
+import { TrialScheduleDetails, trialSchedulePendingLabel } from "./trial-schedule-details";
 import { useWorkspaceLocation } from "./use-workspace-location";
 import { TeacherLeavePanel } from "./teacher-leave-panel";
 import { RecordPicker } from "./record-picker";
@@ -65,6 +67,7 @@ import {
 } from "lucide-react";
 
 import { cleanTimezone } from "@/lib/timezone";
+import { WECOM_HANDOVER_TIMEZONE } from "@/lib/wecom-lp-draft-timezone";
 import { AccountLifecycleWorkspace } from "@/app/account-lifecycle-workspace";
 import { AuthStatusScreen } from "@/app/auth-status-screen";
 import { JiaowubaoAuthorityStatusPanel } from "@/app/jiaowubao-authority-status";
@@ -128,17 +131,17 @@ import {
   type DisplayPreferences,
   type InterfaceLanguage,
 } from "@/lib/display-preferences";
-import { FormEvent, ReactNode, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, Fragment, ReactNode, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   DEMO_LIMITED_ADMIN_USER,
-  DEMO_STAFF_USERS,
   matchesOperationsOwnerFilter,
   operationsOwnerFilterOptions,
   operationsOwnerFormOptions,
   resolveAssignableOperationsOwner,
 } from "@/lib/demo-users";
 import type { DemoSessionRole } from "@/lib/demo-session-token";
+import { resolveTaskTrialSchedule } from "@/lib/task-trial-schedule";
 import {
   DEFAULT_TEACHING_CONTROL_WATCHER,
   closeTrialEscalationTasks,
@@ -156,12 +159,13 @@ import {
 } from "@/lib/ops-tasks";
 import {
   LP_STAGES,
+  LP_RESULT_STATUSES,
   LP_WORKFLOW_TYPES,
-  TRIAL_LEDGER_RESULT_STATUSES,
   TRIAL_OPERATIONS,
   allowedLpResultStatuses,
   changeLpResultStatus,
   changeLpStage,
+  lpResultStatusLabel,
   type LpFieldValues,
   type LpRevision,
   type LpResultAuditEntry,
@@ -190,10 +194,13 @@ import {
   type StudentFollowUp,
   type StudentLessonPackage,
 } from "@/lib/student-records";
-import { LpRevisionHistory, LpWorkflowDetails, LpWorkflowFields, parseLpWorkflowFormData } from "@/app/lp-workflow-fields";
+import type { LpRevisionHistoryProps, LpWorkflowDetailsProps, LpWorkflowFieldsProps, parseLpWorkflowFormData } from "@/app/lp-workflow-fields";
 import { ToDoList, type TaskDeadlineTimeZone, type ToDoFilter } from "@/app/to-do-list";
+import { useJiaowubaoUnclosedTasks } from "@/app/use-jiaowubao-unclosed-tasks";
+import { useWecomHandoverTasks } from "@/app/use-wecom-handover-tasks";
 import { buildStudentRecordsPanelData, StudentRecordsPanel, type StudentHistoricalJwbSnapshot, type StudentRecordPanelSection } from "@/app/student-records-panel";
 import { CoursePackageSummary } from "@/app/course-package-summary";
+import { JiaowubaoHourDiscrepanciesPanel } from "@/app/jiaowubao-hour-discrepancies";
 import { ScheduleMonthView, type ScheduleMonthAvailability, type ScheduleMonthLesson } from "@/app/schedule-month-view";
 import {
   JiaowubaoImportedSchedulePanel,
@@ -414,9 +421,12 @@ import {
   trialLedgerViewHasFilters,
   trialLedgerViewStats,
   trialLedgerViewStorageKey,
+  trialLedgerRequestTime,
+  trialFollowUpStatus,
   type TrialLedgerViewState,
 } from "@/lib/trial-ledger-view";
 import { TENCENT_TRIAL_LEDGER_URL } from "@/lib/tencent-trial-ledger-mirror";
+import type { DraftResultCount } from "@/app/wecom-lp-drafts-panel";
 import {
   JIAOWUBAO_TRIAL_SYNC_MAX_MATCHES,
   jiaowubaoTrialMissingScheduleRefs,
@@ -429,6 +439,18 @@ import {
   type JiaowubaoTrialSyncCommand,
   type JiaowubaoTrialSyncPendingCommand,
 } from "@/lib/jiaowubao-trial-sync";
+
+const LazyLpWorkflowFields = lazy(() => import("@/app/lp-workflow-fields").then((module) => ({ default: module.LpWorkflowFields })));
+const LazyLpWorkflowDetails = lazy(() => import("@/app/lp-workflow-fields").then((module) => ({ default: module.LpWorkflowDetails })));
+const LazyLpRevisionHistory = lazy(() => import("@/app/lp-workflow-fields").then((module) => ({ default: module.LpRevisionHistory })));
+function LpWorkflowFields(props: LpWorkflowFieldsProps) { return <Suspense fallback={null}><LazyLpWorkflowFields {...props} /></Suspense>; }
+function LpWorkflowDetails(props: LpWorkflowDetailsProps) { return <Suspense fallback={null}><LazyLpWorkflowDetails {...props} /></Suspense>; }
+function LpRevisionHistory(props: LpRevisionHistoryProps) { return <Suspense fallback={null}><LazyLpRevisionHistory {...props} /></Suspense>; }
+
+const TrialScreenshotConfirmWorkspace = lazy(() => import("@/app/trial-screenshot-confirm-workspace").then((module) => ({ default: module.TrialScreenshotConfirmWorkspace })));
+
+const WecomLpDraftWorkspace = lazy(() => import("@/app/wecom-lp-draft-workspace").then((module) => ({ default: module.WecomLpDraftWorkspace })));
+
 
 const AvaCalendarLiveClient = lazy(() => import("./ava-calendar/live/calendar-client"));
 const ClassroomMaterialsPanel = lazy(() => import("./classroom-materials-panel"));
@@ -477,6 +499,7 @@ const teacherSubjectOptions = [
 
 type Section =
   | "dashboard"
+  | "resources"
   | "students"
   | "teachers"
   | "schedule"
@@ -717,6 +740,7 @@ type LpItem = {
   trialLedgerOverrides?: TrialLedgerOverrides;
   trialPaid?: boolean;
   trialLedgerNote?: string;
+  trialLpFinalized?: boolean;
   trialLedgerAudit?: TrialLedgerAuditEntry[];
 };
 
@@ -1179,6 +1203,7 @@ type TeacherImportPreview = {
 
 const navigationDefinitions: Array<{ id: Section; label: string; icon: typeof LayoutDashboard; group: "work" | "support" }> = [
   { id: "dashboard", label: "工作台", icon: LayoutDashboard, group: "work" },
+  { id: "resources", label: "资源", icon: FolderOpen, group: "work" },
   { id: "students", label: "学生档案", icon: Users, group: "work" },
   { id: "teachers", label: "老师资源", icon: GraduationCap, group: "work" },
   { id: "schedule", label: "排课", icon: CalendarDays, group: "work" },
@@ -1203,7 +1228,7 @@ function navigationFor(language: InterfaceLanguage) {
 }
 
 const staffSectionIds = new Set<Section>(["dashboard", "students", "teachers", "schedule", "ava-calendar", "courses", "lp", "operations", "renewals", "messages", "files", "accounts"]);
-const teacherSectionIds = new Set<Section>(["dashboard", "students", "schedule", "ava-calendar", "classroom", "accounts"]);
+const teacherSectionIds = new Set<Section>(["dashboard", "resources", "students", "schedule", "ava-calendar", "classroom", "accounts"]);
 const noPayrollAdminSectionIds = new Set<Section>(navigationDefinitions.filter((item) => item.id !== "payroll").map((item) => item.id));
 // Temporary product scope. Add the saved sections back here when they are needed again.
 const TEMPORARY_VISIBLE_SECTION_IDS = new Set<Section>(["payroll"]);
@@ -2406,31 +2431,33 @@ function AccountPasswordForm({
   </form>;
 }
 
-function AuthPasswordChangeScreen({ user, onChanged, onLogout, logoutBusy, logoutError }: { user: string; onChanged: () => void; onLogout: () => void; logoutBusy: boolean; logoutError: string }) {
+function AuthPasswordChangeScreen({ user, onChanged, onLogout, canReturnAdministrator, logoutBusy, logoutError }: { user: string; onChanged: () => void; onLogout: () => void; canReturnAdministrator?: boolean; logoutBusy: boolean; logoutError: string }) {
   return <main className="login-shell password-change-shell">
     <section className="login-panel password-change-panel">
       <div className="brand-mark">吟</div>
-      <p className="eyebrow">账号安全</p>
       <h1>请先设置新密码</h1>
-      <p className="login-copy">完成后会自动加载你的工作视图。</p>
+      {canReturnAdministrator && <ReturnAdministratorButton />}
       <AccountPasswordForm accountLabel={user === "Nixon" ? "Admin" : user} accountLogin={user} forced onChanged={onChanged} onLogout={onLogout} logoutBusy={logoutBusy} logoutError={logoutError} />
     </section>
   </main>;
 }
 
-async function fetchSupabaseSnapshot() {
-  const response = await fetch("/api/app-snapshot", { cache: "no-store" });
-  const body = await response.json().catch(() => ({}));
+async function fetchSupabaseSnapshot(signal?: AbortSignal) {
+  const { response, body: receivedBody } = await fetchJsonWithTimeout(fetch, "/api/app-snapshot", { cache: "no-store", signal }, 30_000);
+  const body = receivedBody ?? {};
   if (!response.ok) throw new Error(body.error || "真实资料读取失败。");
   const payload = body as ImportPayload;
   const managedExamSnapshot = parseManagedExamProjectionSnapshot(
     body.managedExamSnapshot,
     body.versions ?? {},
   );
-  const managedTrialPaymentSnapshot = parseManagedTrialPaymentProjectionSnapshot(
-    body.managedTrialPaymentSnapshot,
-    body.versions ?? {},
-  );
+  const managedTrialPaymentSnapshot = body.managedTrialPaymentSnapshot === null
+    && !MANAGED_TRIAL_PAYMENT_AUTHORITY_ENTITIES.every((entity) => Object.hasOwn(body.versions ?? {}, entity))
+    ? undefined
+    : parseManagedTrialPaymentProjectionSnapshot(
+      body.managedTrialPaymentSnapshot,
+      body.versions ?? {},
+    );
   return {
     ...payload,
     managedExamSnapshot,
@@ -2637,6 +2664,8 @@ export type OperationsInitialSession = Readonly<{
   user: string;
   role: DemoSessionRole | "";
   mustChangePassword: boolean;
+  canSwitchIdentity?: boolean;
+  impersonator?: string | null;
 }>;
 
 function workspaceSessionRole(role: DemoSessionRole | ""): DemoSessionRole {
@@ -2650,14 +2679,16 @@ export default function OperationsApp({ initialSession }: { initialSession: Oper
   const [passwordLogoutBusy, setPasswordLogoutBusy] = useState(false);
   const [passwordLogoutError, setPasswordLogoutError] = useState("");
   const [dataError, setDataError] = useState("");
+  const [dataAttempt, setDataAttempt] = useState(0);
 
   useEffect(() => {
     if (sessionMustChangePassword) return;
 
     let active = true;
+    const controller = new AbortController();
     Promise.all([
-      fetchSupabaseSnapshot(),
-      fetch("/api/nixon-session", { cache: "no-store" }).then((response) => response.json()).catch(() => ({ ok: false })),
+      fetchSupabaseSnapshot(controller.signal),
+      fetchJsonWithTimeout(fetch, "/api/nixon-session", { cache: "no-store", signal: controller.signal }).then(({ body }) => body ?? { ok: false }).catch(() => ({ ok: false })),
     ])
       .then(([payload, nixonSession]) => {
         if (!active) return;
@@ -2667,14 +2698,15 @@ export default function OperationsApp({ initialSession }: { initialSession: Oper
       })
       .catch((error: unknown) => {
         if (!active) return;
-        setDataError(error instanceof Error ? error.message : "Supabase 数据读取失败。");
+        setDataError(error instanceof Error && error.name !== "AbortError" ? error.message : "资料读取超时，请重试。");
         setInitialData(null);
       });
 
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [sessionMustChangePassword]);
+  }, [sessionMustChangePassword, dataAttempt]);
 
   const logoutFromPasswordChange = async () => {
     if (passwordLogoutBusy) return;
@@ -2702,20 +2734,23 @@ export default function OperationsApp({ initialSession }: { initialSession: Oper
     }
   };
 
-  if (sessionMustChangePassword) return <AuthPasswordChangeScreen user={initialSession.user} onChanged={() => setSessionMustChangePassword(false)} onLogout={() => void logoutFromPasswordChange()} logoutBusy={passwordLogoutBusy} logoutError={passwordLogoutError} />;
-  if (dataError) return <AuthStatusScreen title="无法读取真实资料" detail={dataError} />;
+  if (sessionMustChangePassword) return <AuthPasswordChangeScreen user={initialSession.user} onChanged={() => setSessionMustChangePassword(false)} onLogout={() => void logoutFromPasswordChange()} canReturnAdministrator={initialSession.canSwitchIdentity === true && Boolean(initialSession.impersonator)} logoutBusy={passwordLogoutBusy} logoutError={passwordLogoutError} />;
+  if (dataError) return <AuthStatusScreen title="无法读取真实资料" detail={dataError}>
+    <button type="button" onClick={() => { setDataError(""); setDataAttempt((attempt) => attempt + 1); }}>重试读取资料</button>
+    {initialSession.canSwitchIdentity ? <button type="button" onClick={() => void switchAccountIdentity(null).catch((error: unknown) => setDataError(error instanceof Error ? error.message : "返回管理员失败。"))}>返回管理员</button> : null}
+  </AuthStatusScreen>;
   if (!initialData) return <AuthStatusScreen title="正在加载资料" detail="已通过验证，正在读取学生和老师数据。" />;
 
-  return <OperationsWorkspace key={`${initialSession.role}:${initialSession.user}`} initialData={initialData} initialNixonUnlocked={nixonAuthenticated} initialOperator={initialSession.user} initialRole={workspaceSessionRole(initialSession.role)} />;
+  return <OperationsWorkspace key={`${initialSession.role}:${initialSession.user}`} initialData={initialData} initialNixonUnlocked={nixonAuthenticated} initialOperator={initialSession.user} initialRole={workspaceSessionRole(initialSession.role)} canSwitchIdentity={initialSession.canSwitchIdentity === true || nixonAuthenticated} impersonator={initialSession.impersonator} />;
 }
 
-function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperator, initialRole }: { initialData?: ImportPayload; initialNixonUnlocked: boolean; initialOperator: string; initialRole: DemoSessionRole }) {
+function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperator, initialRole, canSwitchIdentity, impersonator }: { initialData?: ImportPayload; initialNixonUnlocked: boolean; initialOperator: string; initialRole: DemoSessionRole; canSwitchIdentity: boolean; impersonator?: string | null }) {
   const defaults = useMemo(() => buildRuntimeDefaults(initialData), [initialData]);
   const [active, setActive] = useWorkspaceLocation<Section>("section", "dashboard");
   const isAvaCalendarView = active === "ava-calendar";
   const sessionOperator = initialOperator || (initialNixonUnlocked ? "Nixon" : defaults.defaultStudents.find((student) => student.owner && student.owner !== "Nixon")?.owner ?? "Abby");
   const isAdminSession = initialNixonUnlocked && initialRole === "admin" && sessionOperator === "Nixon";
-  const [currentOperator, setCurrentOperator] = useState(sessionOperator);
+  const currentOperator = sessionOperator;
   const [displayPreferences, setDisplayPreferences] = useState<DisplayPreferences>(() => readAccountDisplayPreferences(sessionOperator, initialRole, (key) => window.localStorage.getItem(key)));
   const taskDeadlineTimeZone = cleanTimezone(displayPreferences.timezone);
   const taskDeadlineTimeZoneLabel = timezoneLabelFor(taskDeadlineTimeZone, displayPreferences.language);
@@ -2799,6 +2834,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     managedExamProjectionRef.current = cleared;
     setManagedExamProjectionSnapshot(cleared);
   }, []);
+  const canReadManagedTrialPayment = Boolean(initialData?.managedTrialPaymentSnapshot);
   const [managedTrialPaymentProjectionSnapshot, setManagedTrialPaymentProjectionSnapshot] = useState<ManagedTrialPaymentProjectionSnapshot>(() => initialData?.managedTrialPaymentSnapshot ?? {
     versions: {
       bookings: versionFor("bookings"),
@@ -2865,7 +2901,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const [selectedStudentId, setSelectedStudentId] = useWorkspaceLocation("student", defaults.defaultSelectedStudentId);
   const [selectedTeacherId, setSelectedTeacherId] = useWorkspaceLocation("teacher", defaults.defaultSelectedTeacherId);
   const [selectedMessageId, setSelectedMessageId] = useState("MSG-001");
-  const [taskFilter, setTaskFilter] = useState<ToDoFilter>("all");
+  const [taskFilter, setTaskFilter] = useState<ToDoFilter>("today");
   const [skipLinkFocused, setSkipLinkFocused] = useState(false);
   const [taskRefreshKey, setTaskRefreshKey] = useState(0);
   const [legacyTaskDeadlineDraft, setLegacyTaskDeadlineDraft] = useState<Task | null>(null);
@@ -3034,16 +3070,18 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const [courseQuery, setCourseQuery] = useState("");
   const [coursePage, setCoursePage] = useState(1);
   const [selectedCourseId, setSelectedCourseId] = useState(defaults.defaultCourses[0]?.id ?? "");
-  const [lpMode, setLpMode] = useState<"board" | "table">("board");
   const [lpFilter, setLpFilter] = useState("active");
   const [trialLedgerDrafts, setTrialLedgerDrafts] = useState<Record<string, string>>({});
   const [trialLedgerSaving, setTrialLedgerSaving] = useState<Record<string, boolean>>({});
   const [trialLedgerView, setTrialLedgerView] = useState<TrialLedgerViewState>(defaultTrialLedgerViewState);
   const [trialLedgerViewReady, setTrialLedgerViewReady] = useState(false);
   const [trialLedgerViewOwner, setTrialLedgerViewOwner] = useState("");
+  const [wecomDraftResult, setWecomDraftResult] = useState<DraftResultCount | null>(null);
   const [lpDraftType, setLpDraftType] = useState<LpWorkflowType>(LP_WORKFLOW_TYPES[0]);
   const [lpDraftStudentId, setLpDraftStudentId] = useState(defaults.defaultSelectedStudentId);
   const [lpRevisionDraft, setLpRevisionDraft] = useState<LpItem | null>(null);
+  const [trialScreenshotItem, setTrialScreenshotItem] = useState<LpItem | null>(null);
+  const [expandedTrialIntakeIds, setExpandedTrialIntakeIds] = useState<string[]>([]);
   const [examDraft, setExamDraft] = useState<StudentExamRecord | null>(null);
   const [examFormResetToken, setExamFormResetToken] = useState(0);
   const [examSubmissionBusy, setExamSubmissionBusy] = useState(false);
@@ -3793,7 +3831,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   }, [active, activePayrollMonth, canViewPayroll, jiaowubaoCompletedLessonExporting, jiaowubaoCompletedLessonFeed, jiaowubaoCompletedLessonLoading, jiaowubaoCompletedLessonSyncing, melbourneExamMonth]);
 
   useEffect(() => {
-    if (!canUseAdminScope || !isAdminView || active !== "dashboard") return;
+    if (!canUseAdminScope || !isAdminView || active !== "schedule") return;
     const controller = new AbortController();
 
     // eslint-disable-next-line react-hooks/set-state-in-effect -- A current administrator-only reader must replace stale completion evidence before it is rendered in the risk summary.
@@ -3982,9 +4020,10 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     () => new Set(managedTrialPaymentStudents.map((student) => student.id)),
     [managedTrialPaymentStudents],
   );
+  const handoverTaskFeed = useWecomHandoverTasks(active === "dashboard" && !isTeacherView, currentOperator, isAdminView);
   const taskStudentNames = useMemo(() => new Map(
-    [...examStudents, ...managedTrialPaymentStudents].map((student) => [student.id, student.name]),
-  ), [examStudents, managedTrialPaymentStudents]);
+    [...examStudents, ...managedTrialPaymentStudents, ...handoverTaskFeed.students].map((student) => [student.id, student.name]),
+  ), [examStudents, managedTrialPaymentStudents, handoverTaskFeed.students]);
   const scopedTasks = useMemo(() => isAdminView ? tasks : tasks.filter((task) => {
     const managedTrialPaymentTask = isManagedTrialPaymentTask(task);
     if (managedTrialPaymentTask) {
@@ -4019,6 +4058,11 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     () => new Map(trialScheduleMatches.map((match) => [match.lpItemId, match])),
     [trialScheduleMatches],
   );
+  const trialTaskSchedule = useCallback((task: OpsTask) => handoverTaskFeed.schedules.find((schedule) => schedule.taskId === task.id) ?? resolveTaskTrialSchedule(task, {
+    lpItems: scopedLpItems,
+    bookings: scopedBookings,
+    bookingStartsAt: (booking) => bookingInstant(booking).toISOString(),
+  }), [scopedBookings, scopedLpItems, handoverTaskFeed.schedules]);
   const trialTaskTitle = useCallback((task: OpsTask) => {
     const schedule = task.requestAnchorBookingId
       ? lpItems.find((item) => item.id === task.requestAnchorBookingId)?.trialSchedule
@@ -4159,7 +4203,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     return student && teacher ? bookingHasDstRisk(booking, student, teacher) : false;
   }), [scopedBookings, students, teachers]);
   const ownerOptions = useMemo(() => operationsOwnerFilterOptions(recordStudents.map((student) => student.owner)), [recordStudents]);
-  const operatorOptions = useMemo(() => canUseAdminScope ? Array.from(new Set([sessionOperator, DEMO_LIMITED_ADMIN_USER, ...DEMO_STAFF_USERS, ...ownerOptions.filter((owner) => owner !== "Nixon"), ...recordTeachers.map((teacher) => teacher.name)])) : [sessionOperator], [canUseAdminScope, ownerOptions, recordTeachers, sessionOperator]);
+
   const teamOwnerOptions = useMemo(() => operationsOwnerFormOptions(isAdminView ? undefined : currentOperator), [currentOperator, isAdminView]);
   const sourceGroups = useMemo(() => partitionOpsSources(syncSources), [syncSources]);
   const jiaowubaoAuthorityStatus = useMemo(() => findJiaowubaoAuthorityStatus(syncSources), [syncSources]);
@@ -5186,7 +5230,15 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     return () => { cancelled = true; };
   }, [mutateManagedTrialPayment, sessionOperator]);
 
+  const mutateHandoverTask = (taskId: string, action: "complete" | "reopen" | "cannot" | "note", note?: string) => {
+    if (!handoverTaskFeed.tasks.some((task) => task.id === taskId)) return false;
+    void handoverTaskFeed.mutate(taskId, action, note)
+      .then(() => notify(action === "complete" ? "任务已完成" : action === "reopen" ? "任务已恢复到 To Do" : "任务已保存"))
+      .catch((error: unknown) => notify(error instanceof Error ? error.message : "交接任务保存失败"));
+    return true;
+  };
   const completeTask = (taskId: string) => {
+    if (mutateHandoverTask(taskId, "complete")) return;
     const task = tasks.find((item) => item.id === taskId);
     if (!task || task.status === "done") return;
     if (task.ruleKey === TRIAL_PENDING_SCHEDULING_RULE_KEY) {
@@ -5235,6 +5287,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   );
 
   const cannotDoTask = (taskId: string, reason: string) => {
+    if (mutateHandoverTask(taskId, "cannot", reason)) return;
     const task = tasks.find((item) => item.id === taskId);
     const note = reason.trim();
     if (!task || task.status === "done" || !note) return;
@@ -5258,6 +5311,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   };
 
   const reopenTask = (taskId: string) => {
+    if (mutateHandoverTask(taskId, "reopen")) return;
     const task = tasks.find((item) => item.id === taskId);
     if (!task || task.status !== "done") return;
     if (taskUsesDedicatedLifecycle(task)) {
@@ -5297,6 +5351,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   };
 
   const updateTaskNote = (taskId: string, note: string) => {
+    if (mutateHandoverTask(taskId, "note", note)) return;
     const task = tasks.find((item) => item.id === taskId);
     if (!task) return;
     if (taskUsesDedicatedLifecycle(task)) {
@@ -5362,56 +5417,14 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       .catch((error: unknown) => notify(error instanceof Error ? error.message : "老师回复保存失败"));
   };
 
+  const unclosedTaskFeed = useJiaowubaoUnclosedTasks(active === "dashboard" && !isTeacherView, currentOperator, isAdminView);
   const visibleTasks = useMemo(() => {
     const now = taskRefreshKey ? new Date(taskRefreshKey) : new Date();
-    return sortTasksByDueAt(scopedTasks
+    return sortTasksByDueAt([...scopedTasks, ...unclosedTaskFeed.tasks, ...handoverTaskFeed.tasks]
       .filter((task) => !isTrialAcceptanceFixtureTask(task, taskStudentNames.get(task.studentId)))
       .map((task) => refreshTaskStatus(task, now, taskDeadlineTimeZone)));
-  }, [scopedTasks, taskDeadlineTimeZone, taskRefreshKey, taskStudentNames]);
+  }, [scopedTasks, taskDeadlineTimeZone, taskRefreshKey, taskStudentNames, unclosedTaskFeed.tasks, handoverTaskFeed.tasks]);
 
-  const switchOperator = (operator: string, accountRole?: DemoSessionRole) => {
-    const teacherView = accountRole ? accountRole === "teacher" : teacherOperatorNames.has(operator);
-    const adminScope = accountRole
-      ? accountRole === "admin" || accountRole === "limited-admin"
-      : operator === "Nixon" || operator === DEMO_LIMITED_ADMIN_USER;
-    const teacher = teacherView ? recordTeachers.find((item) => item.name.trim().toLocaleLowerCase() === operator.trim().toLocaleLowerCase()) : undefined;
-    const teacherStudentIds = new Set(teacher ? bookings.filter((booking) => booking.teacherId === teacher.id).map((booking) => booking.studentId) : []);
-    const allowedStudents = adminScope ? recordStudents : teacherView ? recordStudents.filter((student) => student.teacher.trim().toLocaleLowerCase() === operator.trim().toLocaleLowerCase() || teacherStudentIds.has(student.id)) : recordStudents.filter((student) => student.owner === operator);
-    setCurrentOperator(operator);
-    setTaskFilter("all");
-    setStudentView(adminScope || teacherView ? "all" : "mine");
-    setStudentOwner("all");
-    setStudentPage(1);
-    setSelectedStudentIds([]);
-    const firstOwnedStudent = allowedStudents[0];
-    const allowedStudentIds = new Set(allowedStudents.map((student) => student.id));
-    if (firstOwnedStudent) setSelectedStudentId(firstOwnedStudent.id);
-    else setSelectedStudentId("");
-    if (teacher) setSelectedTeacherId(teacher.id);
-    const firstBooking = bookings.find((booking) => teacher ? booking.teacherId === teacher.id : allowedStudentIds.has(booking.studentId));
-    const firstMessage = messages.find((message) => allowedStudentIds.has(message.studentId));
-    const firstOperation = operations.find((operation) => allowedStudentIds.has(operation.studentId));
-    if (firstBooking) selectBookingRecord(firstBooking);
-    else {
-      setSelectedBookingId("");
-      setSelectedBookingDate(null);
-      setSelectedBookingDateId(null);
-      setSelectedBookingOccurrenceKey(null);
-      setSelectedBookingSourceDate(null);
-    }
-    if (firstMessage) setSelectedMessageId(firstMessage.id);
-    else setSelectedMessageId("");
-    if (firstOperation) setSelectedOperationId(firstOperation.id);
-    else setSelectedOperationId("");
-    if (!adminScope && !(teacherView ? teacherSectionIds : staffSectionIds).has(active)) setActive("dashboard");
-    if (operator === DEMO_LIMITED_ADMIN_USER && active === "payroll") setActive("dashboard");
-    notify(adminScope ? "已切换到全局管理视图" : teacherView ? `已切换到 ${operator} 的老师视图` : `已切换到 ${operator} 的个人工作视图`);
-  };
-
-  const requestOperatorSwitch = (operator: string) => {
-    if (!canUseAdminScope && operator !== sessionOperator) return;
-    switchOperator(operator);
-  };
 
   const logout = async () => {
     setLogoutBusy(true);
@@ -5479,6 +5492,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     let stopped = false;
     const poller = createSharedStatePoller({
       canRun: () => !document.hidden,
+      successDelayMs: 60_000,
       onError: (error) => {
         clearManagedExamProjection();
         clearManagedTrialPaymentProjection();
@@ -5499,14 +5513,16 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           { versions: advertisedManagedExamVersions, students: [] },
           currentManagedExamVersions,
         )) throw new Error("考试提醒权威版本发生回退");
-        const advertisedManagedTrialPaymentVersions = parseManagedTrialPaymentAuthorityVersions(versionRows);
+        const advertisedManagedTrialPaymentVersions = canReadManagedTrialPayment
+          ? parseManagedTrialPaymentAuthorityVersions(versionRows)
+          : null;
         const currentManagedTrialPaymentVersions = {
           bookings: getCurrentBookingsVersion(),
           students: getCurrentStudentsVersion(),
           lpItems: getCurrentLpItemsVersion(),
           tasks: getCurrentTasksVersion(),
         };
-        if (!managedTrialPaymentSnapshotCanReplace(
+        if (advertisedManagedTrialPaymentVersions && !managedTrialPaymentSnapshotCanReplace(
           { versions: advertisedManagedTrialPaymentVersions, students: [] },
           currentManagedTrialPaymentVersions,
         )) throw new Error("试听收费提醒权威版本发生回退");
@@ -5522,7 +5538,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           || !managedExamSnapshotIsCurrent(managedExamProjectionRef.current, advertisedManagedExamVersions);
         const trialPaymentAuthorityChanged = changed.some((entity) =>
           (MANAGED_TRIAL_PAYMENT_AUTHORITY_ENTITIES as readonly string[]).includes(entity));
-        const refreshManagedTrialPaymentSnapshot = managedTrialPaymentRefreshRequiredRef.current
+        const refreshManagedTrialPaymentSnapshot = advertisedManagedTrialPaymentVersions !== null && (managedTrialPaymentRefreshRequiredRef.current
           || trialPaymentAuthorityChanged
           || !managedTrialPaymentSnapshotIsCurrent(
             managedTrialPaymentProjectionRef.current,
@@ -5531,7 +5547,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           || !managedTrialPaymentSnapshotIsCurrent(
             managedTrialPaymentProjectionRef.current,
             advertisedManagedTrialPaymentVersions,
-          );
+          ));
         const requestedEntities = new Set(changed);
         if (refreshManagedExamSnapshot) {
           MANAGED_EXAM_AUTHORITY_ENTITIES.forEach((entity) => requestedEntities.add(entity));
@@ -5568,7 +5584,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               throw new Error("考试提醒刷新快照已过期");
             }
           }
-          if (refreshManagedTrialPaymentSnapshot) {
+          if (refreshManagedTrialPaymentSnapshot && advertisedManagedTrialPaymentVersions) {
             const authorityVersions = parseManagedTrialPaymentAuthorityVersions(responseRows);
             nextManagedTrialPaymentSnapshot = parseManagedTrialPaymentProjectionSnapshot(
               stateBody.managedTrialPaymentSnapshot,
@@ -5595,8 +5611,9 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           if (nextManagedTrialPaymentSnapshot) {
             replaceManagedTrialPaymentProjection(nextManagedTrialPaymentSnapshot);
           }
-        } else if (!stopped && navigator.onLine) {
-          reportSharedSync("synced", "已同步");
+        }
+        if (!stopped && navigator.onLine) {
+          setSharedSyncState((state) => state === "error" || state === "offline" ? "synced" : state);
         }
       },
     });
@@ -5614,6 +5631,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       window.removeEventListener("online", wake);
     };
   }, [
+    canReadManagedTrialPayment,
     clearManagedExamProjection,
     clearManagedTrialPaymentProjection,
     getCurrentBookingsVersion,
@@ -6057,6 +6075,24 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     });
   };
 
+  const showLpStageView = (stage: LpStage) => {
+    const stageViews: Partial<Record<LpStage, string>> = {
+      "待资料": "waiting",
+      "待审核": "review",
+      "需修改": "revision",
+      "待备课确认": "waiting",
+    };
+    setLpFilter((current) => {
+      if (stage === "完成") return "complete";
+      return current === "all" || current === "active" || current === stageViews[stage] ? current : "active";
+    });
+  };
+
+  const showCommittedLpView = (lpItemId: unknown) => {
+    const item = lpShared.getCurrentValue().find((entry) => entry.id === lpItemId);
+    if (item) showLpStageView(item.stage);
+  };
+
   const advanceLp = (item: LpItem) => {
     const currentIndex = lpStages.indexOf(item.stage);
     const nextStage = lpStages[Math.min(currentIndex + 1, lpStages.length - 1)];
@@ -6074,7 +6110,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       confirmLabel: `调整为 ${stage}`,
       onConfirm: async () => {
         const changedAt = new Date().toISOString();
-        await lpShared.mutateAndCommit((current) => current.map((entry) => {
+        const saved = await lpShared.mutateAndCommit((current) => current.map((entry) => {
           if (entry.id !== item.id) return entry;
           const changed = changeLpStage({
             id: entry.id,
@@ -6087,6 +6123,10 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           }, stage, { id: id("LPA"), at: changedAt, actor: operatorLabel(sessionOperator) });
           return { ...entry, stage: changed.stage, stageAudit: [...changed.audit] };
         }));
+        if (!saved.payload.some((entry) => entry.id === item.id && entry.stage === stage)) {
+          throw new Error("LP 阶段已变化，请刷新后重试");
+        }
+        showLpStageView(stage);
         addAudit("调整 LP 阶段", `${item.title}：${previousStage} → ${stage}`, stage === "完成" ? "green" : "blue");
         notify(`LP 已调整到「${stage}」`, () => {
           const revertedAt = new Date().toISOString();
@@ -6103,7 +6143,13 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             }, previousStage, { id: id("LPA"), at: revertedAt, actor: operatorLabel(sessionOperator) });
             return { ...entry, stage: reverted.stage, stageAudit: [...reverted.audit] };
           }))
-            .then(() => addAudit("撤销 LP 阶段调整", `${item.title}：${stage} → ${previousStage}`, "amber"))
+            .then((saved) => {
+              if (!saved.payload.some((entry) => entry.id === item.id && entry.stage === previousStage)) {
+                throw new Error("LP 阶段已变化，请刷新后重试");
+              }
+              showLpStageView(previousStage);
+              addAudit("撤销 LP 阶段调整", `${item.title}：${stage} → ${previousStage}`, "amber");
+            })
             .catch((error: unknown) => notify(error instanceof Error ? `撤销失败：${error.message}` : "撤销失败，请重试"));
         });
       },
@@ -6147,10 +6193,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       const body = (receivedBody ?? {}) as {
         error?: string;
         lpItemsRow?: RemoteStateRow<LpItem[]>;
+        tasksRow?: RemoteStateRow<Task[]>;
       };
       if (!response.ok) throw new Error(body.error || "试听台账保存失败");
       if (!body.lpItemsRow) throw new Error("试听台账已确认，但没有返回权威 LP 状态");
       lpShared.applyRemote(body.lpItemsRow);
+      if (body.tasksRow) tasksShared.applyRemote(body.tasksRow);
       addAudit("更新试听复盘台账", `${item.title} · ${field}`, "blue");
       notify("试听台账已保存");
     } finally {
@@ -6187,8 +6235,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       return { ...entry, resultStatus: changed.resultStatus, resultAudit: [...(changed.resultAudit ?? [])] };
     }))
       .then(() => {
-        addAudit("更新 LP 业务结果", `${item.title}：${previous ?? "未设置"} → ${resultStatus ?? "未设置"}`, "blue");
-        notify(`LP 业务结果已保存${resultStatus ? `：${resultStatus}` : ""}`);
+        addAudit("更新 LP 业务结果", `${item.title}：${previous ? lpResultStatusLabel(previous) : "未设置"} → ${resultStatus ? lpResultStatusLabel(resultStatus) : "未设置"}`, "blue");
+        notify(`LP 业务结果已保存${resultStatus ? `：${lpResultStatusLabel(resultStatus)}` : ""}`);
       })
       .catch((error: unknown) => notify(error instanceof Error ? error.message : "LP 业务结果保存失败"));
   };
@@ -7993,8 +8041,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     </>;
   };
 
-  const renderDashboard = () => {
-    if (isTeacherView) return renderTeacherDashboard();
+  const renderScheduleOverview = () => {
+    if (isTeacherView) return null;
     const operatorStudents = scopedStudents;
     const operatorStudentIds = new Set(operatorStudents.map((student) => student.id));
     const operatorBookings = currentOperator === "Nixon" ? bookings : bookings.filter((booking) => operatorStudentIds.has(booking.studentId));
@@ -8008,9 +8056,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     const operatorExamStudents = examReminderStudents;
     const operatorDstBookings = dstRiskBookings.filter((booking) => operatorStudentIds.has(booking.studentId));
     const nearestExam = operatorExamStudents[0];
-    const nearestExamRecord = nearestExam
-      ? examRecordsForStudent(nearestExam).find((exam) => exam.examDate) ?? examRecordsForStudent(nearestExam)[0]
-      : undefined;
+    const firstExamRecord = (student: Student | undefined) => {
+      if (!student) return undefined;
+      const records = examRecordsForStudent(student);
+      return records.find((exam) => exam.examDate) ?? records[0];
+    };
+    const nearestExamRecord = firstExamRecord(nearestExam);
     // Only the server-validated completion reader can contribute an AVA risk
     // count. It distinguishes missing from invalid structured AVA and never
     // treats legacy text or an arbitrary month-overlap as current coverage.
@@ -8025,35 +8076,49 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       + operatorExamStudents.length
       + operatorDstBookings.length
       + authoritativeAvaIssueCount;
-    const todayLabel = dateTimeFormat(localeFor(displayPreferences.language), { year: "numeric", month: "long", day: "numeric", weekday: "long", timeZone: displayPreferences.timezone }).format(new Date());
-    return <>
-      <ViewHeading eyebrow={todayLabel} showContext title="工作台" actions={<><button className="secondary-button" type="button" onClick={() => setActive("schedule")}><CalendarDays size={17} /> 查看排课</button><button className="primary-button" type="button" onClick={() => setModal("student")}><UserPlus size={17} /> 新建学生</button></>} />
-      <section className="dashboard-grid">
-        <div><ToDoList tasks={visibleTasks} key={currentOperator} deadlineTimeZone={taskDeadlineTimeZone} deadlineTimeZoneLabel={taskDeadlineTimeZoneLabel} deadlineTimeFormat={displayPreferences.timeFormat} taskTitle={trialTaskTitle} studentName={(studentId) => taskStudentNames.get(studentId)} filter={taskFilter} onFilterChange={setTaskFilter} onComplete={completeTask} onCannotDo={cannotDoTask} onReopen={reopenTask} canReopen={(task) => !isManagedTrialPaymentTask(task) || task.completionOutcome === "cannot_do" || isManagedTrialPaymentConfirmationTask(task)} onUpdateNote={updateTaskNote} onRepairDeadline={canUseAdminScope && isAdminView ? (task) => { const currentTask = tasks.find((candidate) => candidate.id === task.id); if (!currentTask) return; setLegacyTaskDeadlineDraft(currentTask); setModal("legacyTaskDeadline"); } : undefined} canRepairDeadline={(task) => !Object.hasOwn(task, "ruleKey") && !Object.hasOwn(task, "anchorBookingId") && task.status !== "done"} onParentReplied={recordTrialParentReply} onTeacherReplied={recordTrialTeacherReply} onOpen={(task) => goToStudent(task.studentId)} canOpen={(task) => !managedExamStudentIds.has(task.studentId) && !managedTrialPaymentStudentIds.has(task.studentId)} /><button className="text-button" type="button" onClick={() => setModal("task")}><Plus size={16} /> 添加内部任务</button></div>
-        <article className="panel today-panel"><div className="panel-header"><div><h2>今日课程</h2></div><IconButton label="打开排课" onClick={() => setActive("schedule")}><CalendarDays size={18} /></IconButton></div><ScheduleList bookings={operatorTodayBookings} studentById={studentById} teacherById={teacherById} preferences={displayPreferences} onViewAll={() => setActive("schedule")} onOpen={openDashboardLesson} /></article>
-        <article className="panel risk-panel">
-          <div className="panel-header">
-            <div><h2>风险与缺口</h2></div>
-            <StatusPill tone="amber">{operatorRiskCount} 项</StatusPill>
-          </div>
-          {operatorRiskCount > 0 ? <>
-            {operatorTodayBookings.filter((booking) => booking.occurrenceStatus === "abnormal").map((booking) => <RiskRow key={booking.occurrenceKey} tone="red" title={`${studentById(booking.studentId)?.name ?? booking.studentId} 课堂出勤异常`} detail={`${booking.date} ${booking.start} · 待人工复核`} action={() => { selectBookingRecord(booking); setActive("schedule"); }} />)}
-            {nearestExam ? <RiskRow tone="amber" title={`${nearestExam.name} 的考试进入 ${rules.examDays} 天窗口`} detail={`${nearestExamRecord?.subject ?? "考试"} · ${nearestExamRecord?.examDate ?? "待确认"}`} action={managedExamStudentIds.has(nearestExam.id) ? undefined : () => goToStudent(nearestExam.id)} /> : null}
-            {operatorDstBookings.length ? <RiskRow tone="purple" title={`${operatorDstBookings.length} 节长期课受夏令时影响`} detail="学生与老师时差会变化" action={() => setActive("schedule")} /> : null}
+    const renderAvaRisk = () => <>
             {authoritativeAvaInbox && authoritativeAvaSummary && authoritativeAvaIssueCount > 0 ? <RiskRow
               tone={authoritativeAvaSummary.invalid > 0 ? "red" : "blue"}
               title={`${authoritativeAvaIssueCount} 位老师本月 AVA 待补齐`}
               detail={`${authoritativeAvaInbox.month} · 缺少 ${authoritativeAvaSummary.missing}，需修正 ${authoritativeAvaSummary.invalid}${authoritativeAvaSummary.pendingReview ? ` · ${authoritativeAvaSummary.pendingReview} 份待审核` : ""}`}
               action={() => setActive("teachers")}
             /> : null}
-          </> : teacherAvailabilityCompletionLoading ? (
+    </>;
+    const renderEmptyRisk = () => teacherAvailabilityCompletionLoading ? (
             <div className="empty-inline" role="status" aria-live="polite"><RefreshCw size={20} /> 正在读取风险资料…</div>
           ) : teacherAvailabilityCompletionError ? (
             <div className="empty-inline" role="alert"><CircleAlert size={20} /> 老师 AVA 风险暂时无法读取。<button className="text-button" type="button" onClick={() => setActive("teachers")}>打开老师管理</button></div>
           ) : (
             <div className="empty-inline" role="status" aria-live="polite"><CheckCircle2 size={20} /> 当前没有待处理风险</div>
-          )}
+          );
+    const renderRiskItems = () => <>
+
+            {operatorTodayBookings.filter((booking) => booking.occurrenceStatus === "abnormal").map((booking) => <RiskRow key={booking.occurrenceKey} tone="red" title={`${studentById(booking.studentId)?.name ?? booking.studentId} 课堂出勤异常`} detail={`${booking.date} ${booking.start} · 待人工复核`} action={() => { selectBookingRecord(booking); setActive("schedule"); }} />)}
+            {nearestExam ? <RiskRow tone="amber" title={`${nearestExam.name} 的考试进入 ${rules.examDays} 天窗口`} detail={`${nearestExamRecord?.subject ?? "考试"} · ${nearestExamRecord?.examDate ?? "待确认"}`} action={managedExamStudentIds.has(nearestExam.id) ? undefined : () => goToStudent(nearestExam.id)} /> : null}
+            {operatorDstBookings.length ? <RiskRow tone="purple" title={`${operatorDstBookings.length} 节长期课受夏令时影响`} detail="学生与老师时差会变化" action={() => setActive("schedule")} /> : null}
+            {renderAvaRisk()}
+    </>;
+    return <section className="schedule-overview">
+        <article className="panel today-panel"><div className="panel-header"><div><h2>今日课程</h2></div><IconButton label="打开排课" onClick={() => setActive("schedule")}><CalendarDays size={18} /></IconButton></div><ScheduleList bookings={operatorTodayBookings} studentById={studentById} teacherById={teacherById} preferences={displayPreferences} onViewAll={() => setActive("schedule")} onOpen={openDashboardLesson} /></article>
+        <article className="panel risk-panel">
+          <div className="panel-header">
+            <div><h2>风险与缺口</h2></div>
+            <StatusPill tone="amber">{operatorRiskCount} 项</StatusPill>
+          </div>
+          {operatorRiskCount > 0 ? renderRiskItems() : renderEmptyRisk()}
         </article>
+    </section>;
+  };
+
+  const renderDashboard = () => {
+    if (isTeacherView) return renderTeacherDashboard();
+    const todayLabel = dateTimeFormat(localeFor(displayPreferences.language), { year: "numeric", month: "long", day: "numeric", weekday: "long", timeZone: displayPreferences.timezone }).format(new Date());
+    return <>
+      <ViewHeading eyebrow={todayLabel} showContext title="工作台" actions={<><button className="secondary-button" type="button" onClick={() => setActive("schedule")}><CalendarDays size={17} /> 查看排课</button><button className="primary-button" type="button" onClick={() => setModal("student")}><UserPlus size={17} /> 新建学生</button></>} />
+      <section className="task-workspace">
+        {unclosedTaskFeed.error && <div className="form-error" role="alert">未结课任务暂时无法读取。</div>}
+        {handoverTaskFeed.error && <div className="form-error" role="alert">交接任务暂时无法读取。</div>}
+        <div><ToDoList tasks={visibleTasks} key={currentOperator} deadlineTimeZone={taskDeadlineTimeZone} deadlineTimeZoneLabel={taskDeadlineTimeZoneLabel} deadlineTimeFormat={displayPreferences.timeFormat} taskTitle={trialTaskTitle} taskSchedule={trialTaskSchedule} studentName={(studentId) => taskStudentNames.get(studentId)} filter={taskFilter} onFilterChange={setTaskFilter} onComplete={completeTask} onCannotDo={cannotDoTask} onReopen={reopenTask} canReopen={(task) => task.ruleKey !== "wecom.handover.identity" && !(task.studentId.startsWith("WECOM:") && task.ruleKey === "trial.scheduling") && (!isManagedTrialPaymentTask(task) || task.completionOutcome === "cannot_do" || isManagedTrialPaymentConfirmationTask(task))} onUpdateNote={updateTaskNote} onRepairDeadline={canUseAdminScope && isAdminView ? (task) => { const currentTask = tasks.find((candidate) => candidate.id === task.id); if (!currentTask) return; setLegacyTaskDeadlineDraft(currentTask); setModal("legacyTaskDeadline"); } : undefined} canRepairDeadline={(task) => !Object.hasOwn(task, "ruleKey") && !Object.hasOwn(task, "anchorBookingId") && task.status !== "done"} onParentReplied={recordTrialParentReply} onTeacherReplied={recordTrialTeacherReply} onOpen={(task) => goToStudent(task.studentId)} canOpen={(task) => !task.studentId.startsWith("WECOM:") && task.ruleKey !== "jiaowubao.unclosed" && !managedExamStudentIds.has(task.studentId) && !managedTrialPaymentStudentIds.has(task.studentId)} /><button className="text-button" type="button" onClick={() => setModal("task")}><Plus size={16} /> 添加内部任务</button></div>
       </section>
     </>;
   };
@@ -8448,12 +8513,14 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     if (!scopedBookings.length) {
       return <>
         <ViewHeading eyebrow={isTeacherView ? "我的排课" : "排课"} title={isTeacherView ? "我的排课" : "排课"} actions={<button className="primary-button" type="button" onClick={() => openNewBooking()}><CalendarPlus size={17} /> 新建约课</button>} />
+        {renderScheduleOverview()}
         <section className="panel schedule-shell">{scheduleToolbar}{scheduleAttendancePanel}{importedSchedulePanel}{!jiaowubaoImportedScheduleLoading ? <EmptyState title="暂无排课" detail="新建约课后会显示在这里。" /> : null}</section>
       </>;
     }
     if (!displayedBooking || !displayedBookingSeries) {
       return <>
         <ViewHeading eyebrow={isTeacherView ? "我的排课" : "排课"} title={isTeacherView ? "我的排课" : "排课"} actions={<><button className="secondary-button" type="button" onClick={() => { setScheduleFilter("all"); setScheduleDay("all"); setSchedulePage(1); }}>清除排课筛选</button><button className="primary-button" type="button" onClick={() => openNewBooking()}><CalendarPlus size={17} /> 新建约课</button></>} />
+        {renderScheduleOverview()}
         <section className="panel schedule-shell">{scheduleToolbar}{scheduleAttendancePanel}{importedSchedulePanel}{!jiaowubaoImportedScheduleLoading ? <EmptyState title="当前筛选下没有排课" detail="清除筛选后再试。" /> : null}</section>
       </>;
     }
@@ -8462,6 +8529,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     if (!bookingStudent || !bookingTeacher) {
       return <>
         <ViewHeading eyebrow={isTeacherView ? "我的排课" : "排课"} title={isTeacherView ? "我的排课" : "排课"} actions={<button className="primary-button" type="button" onClick={() => openNewBooking()}><CalendarPlus size={17} /> 新建约课</button>} />
+        {renderScheduleOverview()}
         <section className="panel schedule-shell">{scheduleToolbar}{scheduleAttendancePanel}{importedSchedulePanel}<EmptyState title="课程关联资料不完整" detail="课程缺少有效的学生或老师关联，请先修复后再排课。" /></section>
       </>;
     }
@@ -8475,6 +8543,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     };
     return <>
       <ViewHeading eyebrow={isTeacherView ? "我的排课" : "排课"} title={isTeacherView ? "我的排课" : "排课"} actions={<button className="primary-button" type="button" onClick={() => openNewBooking()}><CalendarPlus size={17} /> 新建约课</button>} />
+        {renderScheduleOverview()}
       <section className="panel schedule-shell">
         {scheduleToolbar}
         {scheduleAttendancePanel}
@@ -8596,9 +8665,10 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   };
 
   const renderLp = () => {
-    const visibleLp = scopedLpItems.filter((item) => lpFilter === "review" ? item.stage === "待审核" : lpFilter === "revision" ? item.stage === "需修改" : lpFilter === "waiting" ? item.stage === "待资料" || item.stage === "待备课确认" : lpFilter === "complete" ? item.stage === "完成" : lpFilter === "active" ? item.stage !== "完成" : true);
-    const viewItems = [{ id: "active", label: "进行中", count: scopedLpItems.filter((item) => item.stage !== "完成").length }, { id: "review", label: "待审核", count: scopedLpItems.filter((item) => item.stage === "待审核").length }, { id: "revision", label: "需修改", count: scopedLpItems.filter((item) => item.stage === "需修改").length }, { id: "waiting", label: "等待资料/确认", count: scopedLpItems.filter((item) => item.stage === "待资料" || item.stage === "待备课确认").length }, { id: "complete", label: "已完成", count: scopedLpItems.filter((item) => item.stage === "完成").length }, { id: "all", label: "全部", count: scopedLpItems.length }];
-    const stageTone = (stage: LpItem["stage"]): Tone => stage === "完成" ? "green" : stage === "需修改" ? "red" : stage === "待审核" ? "amber" : stage === "已发老师" ? "blue" : "purple";
+    const legacyLpItems = scopedLpItems.filter((item) => !isTrialLedgerWorkflow(item));
+    const visibleLp = legacyLpItems.filter((item) => lpFilter === "review" ? item.stage === "待审核" : lpFilter === "revision" ? item.stage === "需修改" : lpFilter === "waiting" ? item.stage === "待资料" || item.stage === "待备课确认" : lpFilter === "complete" ? item.stage === "完成" : lpFilter === "active" ? item.stage !== "完成" : true);
+    const viewItems = [{ id: "active", label: "进行中", count: legacyLpItems.filter((item) => item.stage !== "完成").length }, { id: "review", label: "待审核", count: legacyLpItems.filter((item) => item.stage === "待审核").length }, { id: "revision", label: "需修改", count: legacyLpItems.filter((item) => item.stage === "需修改").length }, { id: "waiting", label: "等待资料/确认", count: legacyLpItems.filter((item) => item.stage === "待资料" || item.stage === "待备课确认").length }, { id: "complete", label: "已完成", count: legacyLpItems.filter((item) => item.stage === "完成").length }, { id: "all", label: "全部", count: legacyLpItems.length }];
+    const stageTone = (stage: LpItem["stage"]): Tone => (stage === "完成" || stage === "备课完成") ? "green" : stage === "需修改" ? "red" : stage === "待审核" ? "amber" : stage === "已发老师" ? "blue" : "purple";
     const openLpCreate = () => {
       setLpDraftStudentId(selectedStudent.id);
       setModal("lp");
@@ -8619,18 +8689,21 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     const resultControl = (item: LpItem) => {
       const options = allowedLpResultStatuses(item.workflowType ?? "试听 LP");
       const value = effectiveTrialResultStatus(item) ?? item.resultStatus ?? "";
-      return options.length ? <select className="lp-result-select" value={value} aria-label={`${item.title} 业务结果`} onChange={(event) => setLpResult(item, event.target.value ? event.target.value as LpResultStatus : undefined)}>{value ? null : <option value="">业务结果</option>}{options.map((status) => <option value={status} key={status}>{status}</option>)}</select> : null;
+      return options.length ? <select className="lp-result-select" value={value} aria-label={`${item.title} 业务结果`} onChange={(event) => setLpResult(item, event.target.value ? event.target.value as LpResultStatus : undefined)}>{value ? null : <option value="">业务结果</option>}{options.map((status) => <option value={status} key={status}>{lpResultStatusLabel(status)}</option>)}</select> : null;
     };
-    const trialLedgerItems = scopedLpItems.filter((item) => item.workflowType === "试听 LP" || item.workflowType === "换老师试听");
+    const trialLedgerItems = scopedLpItems.filter((item) => item.workflowType && LP_WORKFLOW_TYPES.includes(item.workflowType));
     const trialLedgerViewInteractive = trialLedgerViewReady && trialLedgerViewOwner === sessionOperator;
     const activeTrialLedgerView = trialLedgerViewInteractive
       ? trialLedgerView
       : defaultTrialLedgerViewState();
+    const canReadWecomDrafts = !isTeacherView && (isAdminView || currentOperator === sessionOperator);
+    const wecomDraftResultKey = JSON.stringify([sessionOperator, activeTrialLedgerView.requestedFrom, activeTrialLedgerView.requestedTo, activeTrialLedgerView.query, activeTrialLedgerView.scheduleMatch]);
+    const wecomDraftCount = wecomDraftResult?.key === wecomDraftResultKey ? wecomDraftResult.count : null;
     const trialLedgerEntries = trialLedgerItems.map((item) => {
       const student = studentById(item.studentId);
       const liveMatch = trialScheduleMatchByLpId.get(item.id);
       const schedule = liveMatch?.link ?? item.trialSchedule;
-      const requestAt = item.trialIntake?.requestSentAt ?? item.requestedAt;
+      const requestAt = trialLedgerRequestTime(item);
       const resultOptions = allowedLpResultStatuses(item.workflowType ?? "试听 LP");
       const automaticStudentName = liveMatch?.studentName || schedule?.studentName
         || item.trialIntake?.studentName || student?.name || "";
@@ -8640,12 +8713,19 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       const automaticLessonMonth = effectiveScheduledAt
         ? isoDateInTimezone(new Date(effectiveScheduledAt), "Australia/Melbourne").slice(0, 7)
         : "";
-      const automaticPlanner = item.trialIntake?.planner || student?.planner || "";
+      const automaticPlanner = item.trialIntake?.planner || String(item.fields?.planner ?? student?.planner ?? "");
       const automaticSubject = String(item.fields?.subject ?? student?.course ?? "");
-      const automaticTeacher = schedule?.teacherName || String(item.fields?.assignedTeacher ?? student?.teacher ?? "");
+      const automaticTeacher = schedule?.teacherName || String(item.fields?.assignedTeacher ?? item.fields?.newTeacher ?? item.fields?.substituteTeacher ?? item.fields?.teacher ?? student?.teacher ?? "");
       const automaticPaid = ["付费试听（已付费）", "在读学生付费试听"]
         .includes(String(item.fields?.trialPaymentMethod ?? ""));
       const storedPaid = trialLedgerStoredValue(item, "trialPaid");
+      const requiredParentRules = [
+        ...(["需教务跟进", "需要跟进"].includes(String(item.fields?.specifiedContentStatus)) ? ["trial.manual-request.specified-content"] : []),
+        ...(item.trialIntake?.writingRequired ? ["trial.manual-request.writing"] : []),
+        ...(item.trialIntake?.paperRequired ? ["trial.manual-request.paper-send", "trial.manual-request.paper-receive"] : []),
+      ];
+      const parentRequired = requiredParentRules.length > 0 ? true : item.trialIntake && item.fields?.specifiedContentStatus ? false : undefined;
+      const prepRequired = item.fields?.preparationFollowUp === "是" ? true : item.fields?.preparationFollowUp === "否" ? false : undefined;
       return {
         item,
         schedule,
@@ -8662,6 +8742,10 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         storedPaid,
         row: {
           id: item.id,
+          scheduleMatched: Boolean(schedule?.source === "jiaowubao-open-api"),
+          parentFollowUp: trialFollowUpStatus({ lpItemId: item.id, required: parentRequired, ruleKeys: requiredParentRules, tasks: scopedTasks }),
+          preparationFollowUp: trialFollowUpStatus({ lpItemId: item.id, required: prepRequired, ruleKeys: ["trial.jiaowubao.prep-n1"], tasks: scopedTasks }),
+          handoverText: [item.title, ...Object.values(item.fields ?? {}).filter((value) => typeof value === "string")].join(" "),
           studentName: String(trialLedgerStoredValue(item, "studentName") ?? automaticStudentName),
           guardianWechat: String(trialLedgerStoredValue(item, "guardianWechat") ?? automaticGuardianWechat),
           workflowType: String(trialLedgerStoredValue(item, "workflowType") ?? item.workflowType ?? "试听 LP"),
@@ -8675,9 +8759,9 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           planner: String(trialLedgerStoredValue(item, "planner") ?? automaticPlanner),
           subject: String(trialLedgerStoredValue(item, "subject") ?? automaticSubject),
           teacher: String(trialLedgerStoredValue(item, "teacher") ?? automaticTeacher),
-          resultStatus: effectiveTrialResultStatus(item) ?? "试听未进行",
+          resultStatus: isTrialLedgerWorkflow(item) ? effectiveTrialResultStatus(item) ?? "试听未进行" : item.resultStatus ?? "",
           paid: typeof storedPaid === "boolean" ? storedPaid : automaticPaid,
-          note: String(trialLedgerStoredValue(item, "trialLedgerNote") ?? ""),
+          note: String(trialLedgerStoredValue(item, "trialLedgerNote") ?? (isTrialLedgerWorkflow(item) ? "" : item.fields?.specialNotes ?? item.fields?.modificationRequirements ?? item.fields?.handoverNotes ?? item.fields?.enrollmentHandoverNotes ?? "")),
         },
       };
     });
@@ -8846,18 +8930,42 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         </span>
       </div>;
     };
-    const trialIntakeDetails = (item: LpItem) => item.workflowType === "试听 LP" ? <details className="trial-intake-details">
-      <summary>查看试听交接详情</summary>
-      <LpWorkflowDetails type="试听 LP" fields={item.fields ?? {}} />
-      {item.trialIntake ? <dl>
-        <div><dt>规划老师</dt><dd>{item.trialIntake.planner}</dd></div>
-        <div><dt>交接时间</dt><dd>{formatInstant(new Date(item.trialIntake.requestSentAt), displayPreferences.timezone, displayPreferences)}</dd></div>
-        <div><dt>对接对象</dt><dd>{[item.trialIntake.contactParents ? "家长" : "", item.trialIntake.contactStudent ? "学生本人" : ""].filter(Boolean).join("、")}{item.trialIntake.contactNote ? ` · ${item.trialIntake.contactNote}` : ""}</dd></div>
-        <div><dt>写作</dt><dd>{item.trialIntake.writingRequired ? "需要" : "不需要"}{item.trialIntake.writingNote ? ` · ${item.trialIntake.writingNote}` : ""}</dd></div>
-        <div><dt>试卷</dt><dd>{item.trialIntake.paperRequired ? "需要发卷并收卷" : "不需要"}{item.trialIntake.paperNote ? ` · ${item.trialIntake.paperNote}` : ""}</dd></div>
-        <div><dt>试听时长</dt><dd>{item.trialIntake.trialDurationMinutes} 分钟{item.trialIntake.trialDurationNote ? ` · ${item.trialIntake.trialDurationNote}` : ""}</dd></div>
-      </dl> : <p>历史试听 LP 未包含新版手册字段。</p>}
-    </details> : null;
+    const trialScreenshotAllowed = (item: LpItem) => item.workflowType === "试听 LP" && !isTeacherView && item.stage !== "完成" && item.resultStatus !== "已取消" && Boolean(studentById(item.studentId)) && !studentById(item.studentId)?.importArchived;
+    const pendingScheduleLabel = (item: LpItem) => {
+      const student = studentById(item.studentId);
+      const fields = item.fields ?? {};
+      return trialSchedulePendingLabel({
+        archived: student?.importArchived,
+        stage: item.stage,
+        resultStatus: item.resultStatus,
+        studentNameConfirmed: [
+          student?.jwbMatchStatus === "matched",
+          item.trialIntake?.studentName,
+          fields.studentNameKnown === true && fields.studentName,
+        ].some(Boolean),
+        requestAt: trialLedgerRequestTime(item),
+        windowStartsAt: trialScheduleWindow.startsAt,
+        loading: jiaowubaoImportedScheduleLoading,
+        sourceState: currentJiaowubaoImportedSchedule?.state,
+      });
+    };
+    const trialIntakeDetails = (item: LpItem) => {
+      if (item.workflowType !== "试听 LP" && item.workflowType !== "换老师试听") return null;
+      return <section className="trial-intake-details" aria-label={`${item.title} 试听交接详情`}>
+        {trialScreenshotAllowed(item) && <button className="secondary-button" type="button" onClick={() => setTrialScreenshotItem(item)}>补全教务宝小课表</button>}
+        {stageControls(item, true)}
+        <LpWorkflowDetails type={item.workflowType} fields={item.fields ?? {}} formatTime={(value) => formatInstant(new Date(value), WECOM_HANDOVER_TIMEZONE, displayPreferences)} />
+        <TrialScheduleDetails schedule={trialScheduleMatchByLpId.get(item.id)?.link ?? item.trialSchedule} pendingLabel={pendingScheduleLabel(item)} />
+        {item.trialIntake ? <dl>
+          <div><dt>规划老师</dt><dd>{item.trialIntake.planner}</dd></div>
+          <div><dt>交接时间</dt><dd>{formatInstant(new Date(item.trialIntake.requestSentAt), WECOM_HANDOVER_TIMEZONE, displayPreferences)}</dd></div>
+          <div><dt>对接对象</dt><dd>{[item.trialIntake.contactParents ? "家长" : "", item.trialIntake.contactStudent ? "学生本人" : ""].filter(Boolean).join("、")}{item.trialIntake.contactNote ? ` · ${item.trialIntake.contactNote}` : ""}</dd></div>
+          <div><dt>写作</dt><dd>{item.trialIntake.writingRequired ? "需要" : "不需要"}{item.trialIntake.writingNote ? ` · ${item.trialIntake.writingNote}` : ""}</dd></div>
+          <div><dt>试卷</dt><dd>{item.trialIntake.paperRequired ? "需要发卷并收卷" : "不需要"}{item.trialIntake.paperNote ? ` · ${item.trialIntake.paperNote}` : ""}</dd></div>
+          <div><dt>交接试听时长</dt><dd>{item.trialIntake.trialDurationMinutes} 分钟{item.trialIntake.trialDurationNote ? ` · ${item.trialIntake.trialDurationNote}` : ""}</dd></div>
+        </dl> : item.workflowType === "试听 LP" ? <p>历史试听 LP 未包含新版手册字段。</p> : null}
+      </section>;
+    };
 
     return <>
       <ViewHeading eyebrow="试听与 LP" title="试听与 LP" actions={<>
@@ -8866,13 +8974,29 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         <button className="secondary-button" type="button" disabled={jiaowubaoImportedScheduleLoading || trialScheduleSyncing} onClick={() => void syncTrialSchedulesFromJiaowubao()}><RefreshCw size={16} /> {trialScheduleSyncing ? "正在核对任务…" : jiaowubaoImportedScheduleLoading ? "正在读取教务宝…" : `后台自动同步 · 立即核对${trialScheduleMatches.length ? ` (${trialScheduleMatches.length})` : ""}`}</button>
         <button className="primary-button" type="button" onClick={openLpCreate}><Plus size={17} /> 创建 LP</button>
       </>} />
+      {trialScreenshotItem && !isTeacherView && scopedLpItems.some((item) => item.id === trialScreenshotItem.id && trialScreenshotAllowed(item)) && <Suspense fallback={null}><TrialScreenshotConfirmWorkspace
+        key={`${sessionOperator}:${trialScreenshotItem.id}`}
+        item={trialScreenshotItem}
+        studentName={studentById(trialScreenshotItem.studentId)?.name ?? "姓名待补"}
+        expectedVersions={{ students: studentsShared.version, lpItems: lpShared.version, tasks: tasksShared.version }}
+        Dialog={Dialog}
+        notify={notify}
+        onClose={() => setTrialScreenshotItem(null)}
+        onCommitted={(body) => {
+          lpShared.applyRemote(body.lpItemsRow as RemoteStateRow<LpItem[]>);
+          tasksShared.applyRemote(body.tasksRow as RemoteStateRow<Task[]>);
+        }}
+      /></Suspense>}
       <section className="panel trial-ledger-panel" aria-labelledby="trial-ledger-title">
-        <header className="panel-header trial-ledger-header"><div><p className="eyebrow">【吟领教育】学员信息管理（LP）</p><h2 id="trial-ledger-title">试听复盘台账</h2></div><div className="trial-ledger-status"><StatusPill tone={currentJiaowubaoImportedSchedule?.state === "complete" ? "green" : currentJiaowubaoImportedSchedule?.state === "stale" ? "amber" : "purple"}>{jiaowubaoImportedScheduleLoading ? "读取教务宝" : currentJiaowubaoImportedSchedule?.state === "complete" ? "真实课表已连接" : currentJiaowubaoImportedSchedule?.state === "stale" ? "快照已过期" : "等待真实课表"}</StatusPill><span>{trialLedgerStats.total === trialLedgerItems.length ? `${trialLedgerItems.length} 条试听` : `${trialLedgerStats.total} / ${trialLedgerItems.length} 条试听`}</span></div></header>
-        {trialLedgerItems.length ? <>
-          <section className="trial-ledger-tools" aria-label="试听台账筛选与排序">
+        <header className="panel-header trial-ledger-header"><div><h2 id="trial-ledger-title">LP 交接台账</h2></div><div className="trial-ledger-status"><StatusPill tone={currentJiaowubaoImportedSchedule?.state === "complete" ? "green" : currentJiaowubaoImportedSchedule?.state === "stale" ? "amber" : "purple"}>{jiaowubaoImportedScheduleLoading ? "读取教务宝" : currentJiaowubaoImportedSchedule?.state === "complete" ? "真实课表已连接" : currentJiaowubaoImportedSchedule?.state === "stale" ? "快照已过期" : "等待真实课表"}</StatusPill><span>{trialLedgerStats.total === trialLedgerItems.length ? `${trialLedgerItems.length} 条记录` : `${trialLedgerStats.total} / ${trialLedgerItems.length} 条记录`}</span></div></header>
+          <section className="trial-ledger-tools" aria-label="LP 台账筛选与排序">
             <div className="trial-ledger-filter-grid">
-              <label className="trial-ledger-query"><span>搜索</span><input disabled={!trialLedgerViewInteractive} type="search" value={activeTrialLedgerView.query} placeholder="学生、家长微信、科目、老师或备注" onChange={(event) => updateTrialLedgerView({ query: event.target.value })} /></label>
-              <label><span>LP 类型</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.workflowType} onChange={(event) => updateTrialLedgerView({ workflowType: event.target.value })}><option value="all">全部类型</option>{TRIAL_LEDGER_WORKFLOW_TYPES.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+              <label className="trial-ledger-query"><span>搜索</span><input disabled={!trialLedgerViewInteractive} type="search" maxLength={120} value={activeTrialLedgerView.query} placeholder="学生、家长微信、交接内容或备注" onChange={(event) => updateTrialLedgerView({ query: event.target.value })} /></label>
+              <label><span>课表匹配</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.scheduleMatch} onChange={(event) => updateTrialLedgerView({ scheduleMatch: event.target.value as TrialLedgerViewState["scheduleMatch"] })}><option value="all">全部匹配情况</option><option value="matched">有小课表</option><option value="unmatched">无小课表</option></select></label>
+              <label><span>需求时间从（北京时间）</span><input disabled={!trialLedgerViewInteractive} type="datetime-local" value={activeTrialLedgerView.requestedFrom} onChange={(event) => updateTrialLedgerView({ requestedFrom: event.target.value })} /></label>
+              <label><span>需求时间至（北京时间）</span><input disabled={!trialLedgerViewInteractive} type="datetime-local" value={activeTrialLedgerView.requestedTo} onChange={(event) => updateTrialLedgerView({ requestedTo: event.target.value })} /></label>
+              {(["parentFollowUp", "preparationFollowUp"] as const).map((key) => <label key={key}><span>{key === "parentFollowUp" ? "二要一发" : "备课跟进"}</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView[key]} onChange={(event) => updateTrialLedgerView({ [key]: event.target.value })}><option value="all">全部跟进状态</option><option value="required">需要跟进</option><option value="completed">已跟进</option><option value="not_required">不需要跟进</option></select></label>)}
+              <label><span>LP 类型</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.workflowType} onChange={(event) => updateTrialLedgerView({ workflowType: event.target.value })}><option value="all">全部类型</option>{LP_WORKFLOW_TYPES.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
               <label><span>上课月份</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.lessonMonth} onChange={(event) => updateTrialLedgerView({ lessonMonth: event.target.value })}><option value="all">全部月份</option>{trialLedgerFilterOptions("lessonMonth").map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
               <label><span>上课日期从</span><input disabled={!trialLedgerViewInteractive} type="date" value={activeTrialLedgerView.scheduledFrom} onChange={(event) => updateTrialLedgerView({ scheduledFrom: event.target.value })} /></label>
               <label><span>上课日期至</span><input disabled={!trialLedgerViewInteractive} type="date" value={activeTrialLedgerView.scheduledTo} onChange={(event) => updateTrialLedgerView({ scheduledTo: event.target.value })} /></label>
@@ -8880,10 +9004,14 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               <label><span>课程规划老师</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.planner} onChange={(event) => updateTrialLedgerView({ planner: event.target.value })}><option value="all">全部规划老师</option>{trialLedgerFilterOptions("planner").map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
               <label><span>科目</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.subject} onChange={(event) => updateTrialLedgerView({ subject: event.target.value })}><option value="all">全部科目</option>{trialLedgerFilterOptions("subject").map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
               <label><span>老师</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.teacher} onChange={(event) => updateTrialLedgerView({ teacher: event.target.value })}><option value="all">全部老师</option>{trialLedgerFilterOptions("teacher").map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
-              <label><span>试听状态</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.resultStatus} onChange={(event) => updateTrialLedgerView({ resultStatus: event.target.value })}><option value="all">全部状态</option>{TRIAL_LEDGER_RESULT_STATUSES.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+              <label><span>业务结果</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.resultStatus} onChange={(event) => updateTrialLedgerView({ resultStatus: event.target.value })}><option value="all">全部状态</option>{LP_RESULT_STATUSES.map((value) => <option value={value} key={value}>{lpResultStatusLabel(value)}</option>)}</select></label>
               <label><span>是否付费</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.paid} onChange={(event) => updateTrialLedgerView({ paid: event.target.value as TrialLedgerViewState["paid"] })}><option value="all">全部</option><option value="paid">是</option><option value="unpaid">否</option></select></label>
               <label><span>排序字段</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.sortKey} onChange={(event) => updateTrialLedgerView({ sortKey: event.target.value as TrialLedgerViewState["sortKey"] })}><option value="scheduledAt">上课日期/时间</option><option value="requestedAt">请求日期/时间</option><option value="lessonMonth">上课月份</option><option value="studentName">学生姓名</option></select></label>
               <label><span>排序方向</span><select disabled={!trialLedgerViewInteractive} value={activeTrialLedgerView.sortDirection} onChange={(event) => updateTrialLedgerView({ sortDirection: event.target.value as TrialLedgerViewState["sortDirection"] })}><option value="desc">降序（最新优先）</option><option value="asc">升序（最早优先）</option></select></label>
+            </div>
+            <div className="trial-ledger-tool-footer" role="status" aria-label="交接筛选结果">
+              <span>已创建 LP：{trialLedgerStats.total} 条</span>
+              {canReadWecomDrafts && <button className="secondary-button" type="button" aria-controls="wecom-lp-drafts" onClick={() => { const panel = document.getElementById("wecom-lp-drafts"); panel?.scrollIntoView({ block: "start" }); panel?.querySelector("h2")?.focus({ preventScroll: true }); }}>{wecomDraftCount === null ? "查看机器人交接" : `机器人交接：${wecomDraftCount} 条`}</button>}
             </div>
             <div className="trial-ledger-tool-footer">
               <span><Filter size={14} aria-hidden="true" />筛选只保存在当前登录账号，不影响其他人。</span>
@@ -8892,69 +9020,95 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           </section>
           <div className="trial-ledger-stats" role="status" aria-live="polite">
             <span className="trial-ledger-stat-total"><small>筛选结果</small><strong>{trialLedgerStats.total}</strong></span>
-            {TRIAL_LEDGER_RESULT_STATUSES.map((status) => <span key={status}><small>{status}</small><strong>{trialLedgerStats.byStatus[status] ?? 0}</strong></span>)}
+            {LP_RESULT_STATUSES.map((status) => <span key={status}><small>{lpResultStatusLabel(status)}</small><strong>{trialLedgerStats.byStatus[status] ?? 0}</strong></span>)}
             <span className="trial-ledger-success-rate" title="成功率只计算已明确为成功或失败的试听"><small>成功率</small><strong>{trialLedgerStats.successRate === null ? "—" : `${trialLedgerStats.successRate}%`}</strong><em>成功 {trialLedgerStats.successful} / 已出结果 {trialLedgerStats.resolved}</em></span>
           </div>
           {visibleTrialLedgerEntries.length ? <div className="trial-ledger-scroll">
           <table className="trial-ledger-table">
-            <caption className="visually-hidden">试听 LP 销售复盘台账；自动值可逐列人工修正并恢复</caption>
-            <thead><tr><th scope="col">学生姓名</th><th scope="col">家长微信名</th><th scope="col">LP 类型</th><th scope="col">上课月份</th><th scope="col">请求日期/时间</th><th scope="col">上课日期</th><th scope="col">上课时间（墨尔本）</th><th scope="col">教务</th><th scope="col">课程规划老师</th><th scope="col">科目</th><th scope="col">老师</th><th scope="col">试听状态</th><th scope="col">是否付费</th><th scope="col">备注</th></tr></thead>
+            <caption className="visually-hidden">LP 交接台账</caption>
+            <thead><tr><th scope="col">学生姓名</th><th scope="col">家长微信名</th><th scope="col">LP 类型</th><th scope="col">上课月份</th><th scope="col">请求日期/时间（北京时间）</th><th scope="col">上课日期</th><th scope="col">上课时间（墨尔本）</th><th scope="col">教务</th><th scope="col">课程规划老师</th><th scope="col">科目</th><th scope="col">老师</th><th scope="col">业务结果</th><th scope="col">是否付费</th><th scope="col">备注</th><th scope="col">教务宝小课表</th><th scope="col">LP 已定稿</th></tr></thead>
             <tbody>{visibleTrialLedgerEntries.map((entry) => {
               const { item, schedule, requestAt, resultOptions, automaticStudentName, automaticGuardianWechat, automaticScheduledAt, automaticLessonMonth, automaticPlanner, automaticSubject, automaticTeacher, automaticPaid, storedPaid } = entry;
               const paidKey = `${item.id}:trialPaid`;
               const resultKey = `${item.id}:resultStatus`;
-              return <tr key={item.id}>
-                <td>{ledgerTextCell({ item, field: "studentName", automaticValue: automaticStudentName, label: `${automaticStudentName || item.id} 学生姓名`, list: "trial-ledger-student-options", placeholder: "未提到", openStudent: true })}</td>
+              if (!isTrialLedgerWorkflow(item)) return <tr key={item.id}>
+                <td>{entry.row.studentName || "—"}</td>
+                <td>{entry.row.guardianWechat || "—"}</td>
+                <td>{entry.row.workflowType}</td>
+                <td>{entry.row.lessonMonth || "—"}</td>
+                <td>{requestAt ? formatInstant(new Date(requestAt), WECOM_HANDOVER_TIMEZONE, displayPreferences) : "—"}</td>
+                <td>—</td>
+                <td>—</td>
+                <td>{entry.row.operationsOwner || "—"}</td>
+                <td>{automaticPlanner || "—"}</td>
+                <td>{automaticSubject || "—"}</td>
+                <td>{automaticTeacher || "—"}</td>
+                <td>{item.resultStatus ? lpResultStatusLabel(item.resultStatus) : item.stage}</td>
+                <td>—</td>
+                <td>{entry.row.note || "—"}</td>
+                <td>—</td>
+                <td>—</td>
+              </tr>;
+              const detailId = `trial-intake-${encodeURIComponent(item.id)}`;
+              const detailExpanded = expandedTrialIntakeIds.includes(item.id);
+              return <Fragment key={item.id}><tr>
+                <td>{ledgerTextCell({ item, field: "studentName", automaticValue: automaticStudentName, label: `${automaticStudentName || item.id} 学生姓名`, list: "trial-ledger-student-options", placeholder: "未提到", openStudent: true })}<button className="trial-intake-toggle" type="button" aria-expanded={detailExpanded} aria-controls={detailId} onClick={() => setExpandedTrialIntakeIds((current) => current.includes(item.id) ? current.filter((id) => id !== item.id) : [...current, item.id])}>{detailExpanded ? "收起试听交接详情" : "查看试听交接详情"}</button></td>
                 <td>{ledgerTextCell({ item, field: "guardianWechat", automaticValue: automaticGuardianWechat, label: `${automaticStudentName || item.id} 家长微信名`, list: "trial-ledger-guardian-options", placeholder: "待填写" })}</td>
                 <td>{ledgerSelectCell({ item, field: "workflowType", automaticValue: item.workflowType ?? "试听 LP", label: `${automaticStudentName || item.id} LP 类型`, options: TRIAL_LEDGER_WORKFLOW_TYPES })}</td>
                 <td>{ledgerTextCell({ item, field: "lessonMonth", automaticValue: automaticLessonMonth, label: `${automaticStudentName || item.id} 上课月份`, type: "month", placeholder: "待排课", sourceLabel: "按墨尔本排课自动生成" })}</td>
-                <td>{ledgerTextCell({ item, field: "requestedAt", automaticValue: requestAt ?? "", label: `${automaticStudentName || item.id} 请求日期和时间`, type: "datetime-local", timezone: displayPreferences.timezone, placeholder: "待填写" })}</td>
+                <td>{ledgerTextCell({ item, field: "requestedAt", automaticValue: requestAt ?? "", label: `${automaticStudentName || item.id} 请求日期和时间（北京时间）`, type: "datetime-local", timezone: WECOM_HANDOVER_TIMEZONE, placeholder: "待填写" })}</td>
                 <td>{ledgerSchedulePartCell({ item, automaticValue: automaticScheduledAt, part: "date", label: `${automaticStudentName || item.id} 上课日期`, sourceLabel: schedule?.source === "jiaowubao-open-api" ? "教务宝真实数据" : "等待排课" })}</td>
                 <td>{ledgerSchedulePartCell({ item, automaticValue: automaticScheduledAt, part: "time", label: `${automaticStudentName || item.id} 上课时间（墨尔本）`, sourceLabel: schedule?.source === "jiaowubao-open-api" ? "教务宝真实数据" : "等待排课" })}</td>
                 <td>{ledgerSelectCell({ item, field: "operationsOwner", automaticValue: item.owner, label: `${automaticStudentName || item.id} 教务`, options: TRIAL_OPERATIONS })}</td>
                 <td>{ledgerSelectCell({ item, field: "planner", automaticValue: automaticPlanner, label: `${automaticStudentName || item.id} 课程规划老师`, options: TRIAL_LEDGER_PLANNERS })}</td>
                 <td>{ledgerTextCell({ item, field: "subject", automaticValue: automaticSubject, label: `${automaticStudentName || item.id} 科目`, list: "trial-ledger-subject-options", placeholder: "待填写" })}</td>
                 <td>{ledgerTextCell({ item, field: "teacher", automaticValue: automaticTeacher, label: `${automaticStudentName || item.id} 老师`, list: "trial-ledger-teacher-options", placeholder: "待匹配", sourceLabel: schedule?.teacherName ? "教务宝真实数据" : "自动填充" })}</td>
-                <td><div className={`ledger-edit-cell ${item.resultStatus ? "manual" : "automatic"}`}><select className="ledger-cell-input" disabled={trialLedgerSaving[resultKey] === true} value={effectiveTrialResultStatus(item) ?? ""} aria-label={`${automaticStudentName || item.id} 试听状态`} onChange={(event) => setLpResult(item, event.target.value as LpResultStatus)}>{resultOptions.map((status) => <option value={status} key={status}>{status}</option>)}</select><span className="ledger-cell-meta"><small>{trialLedgerSaving[resultKey] ? "保存中…" : item.resultStatus ? "人工结果" : "新建默认值"}</small></span></div></td>
+                <td><div className={`ledger-edit-cell ${item.resultStatus ? "manual" : "automatic"}`}><select className="ledger-cell-input" disabled={trialLedgerSaving[resultKey] === true} value={effectiveTrialResultStatus(item) ?? ""} aria-label={`${automaticStudentName || item.id} 试听状态`} onChange={(event) => setLpResult(item, event.target.value as LpResultStatus)}>{resultOptions.map((status) => <option value={status} key={status}>{lpResultStatusLabel(status)}</option>)}</select><span className="ledger-cell-meta"><small>{trialLedgerSaving[resultKey] ? "保存中…" : item.resultStatus ? "人工结果" : "新建默认值"}</small></span></div></td>
                 <td><div className={`ledger-edit-cell ${storedPaid === undefined ? "automatic" : "manual"}`}><select className="ledger-cell-input" disabled={trialLedgerSaving[paidKey] === true} value={storedPaid === undefined ? "" : storedPaid ? "true" : "false"} aria-label={`${automaticStudentName || item.id} 是否付费`} onChange={(event) => { const value = event.target.value === "" ? undefined : event.target.value === "true"; void saveTrialLedgerFieldAtomic(item, "trialPaid", value).catch((error: unknown) => notify(error instanceof Error ? error.message : "试听台账保存失败")); }}><option value="">自动 · {automaticPaid ? "是" : "否"}</option><option value="true">是</option><option value="false">否</option></select><span className="ledger-cell-meta"><small>{trialLedgerSaving[paidKey] ? "保存中…" : storedPaid === undefined ? "按付费方式自动判断" : "手动值"}</small></span></div></td>
                 <td>{ledgerTextCell({ item, field: "trialLedgerNote", automaticValue: "", label: `${automaticStudentName || item.id} 试听备注`, placeholder: "补充备注" })}</td>
-              </tr>;
+                <td><TrialScheduleDetails schedule={schedule} pendingLabel={pendingScheduleLabel(item)} onComplete={trialScreenshotAllowed(item) ? () => setTrialScreenshotItem(item) : undefined} /></td>
+                <td><input type="checkbox" aria-label={`${automaticStudentName || item.id} LP 已定稿`} checked={item.trialLpFinalized === true} disabled={trialLedgerSaving[`${item.id}:lpFinalized`] === true} onChange={(event) => { void saveTrialLedgerFieldAtomic(item, "lpFinalized", event.target.checked).catch((error: unknown) => notify(error instanceof Error ? error.message : "LP 定稿状态保存失败")); }} /></td>
+              </tr>{detailExpanded && <tr className="trial-ledger-detail-row" id={detailId}><td colSpan={16}>{trialIntakeDetails(item)}</td></tr>}</Fragment>;
             })}</tbody>
           </table>
           <datalist id="trial-ledger-student-options">{scopedStudents.map((student) => <option value={student.name} key={student.id} />)}</datalist>
           <datalist id="trial-ledger-guardian-options">{Array.from(new Set(scopedStudents.map((student) => student.guardianWechat || student.guardian).filter(Boolean))).map((guardian) => <option value={guardian} key={guardian} />)}</datalist>
           <datalist id="trial-ledger-subject-options">{Array.from(new Set([...courses.map((course) => course.name), ...scopedStudents.map((student) => student.course)].filter(Boolean))).map((subject) => <option value={subject} key={subject} />)}</datalist>
           <datalist id="trial-ledger-teacher-options">{recordTeachers.map((teacher) => <option value={teacher.name} key={teacher.id} />)}</datalist>
-        </div> : <div className="empty-inline trial-ledger-filter-empty">当前筛选没有符合条件的试听；清除筛选即可查看全部 {trialLedgerItems.length} 条。</div>}
-        </> : <div className="empty-inline">还没有试听 LP；创建后会自动进入 14 列台账。</div>}
+        </div> : <div className="empty-inline trial-ledger-filter-empty">{trialLedgerItems.length ? `当前筛选没有符合条件的已创建 LP；清除筛选即可查看全部 ${trialLedgerItems.length} 条。` : "还没有已创建的 LP。"}</div>}
       </section>
-      <section className="panel collection-shell">
-        <div className="view-bar">
-          <ViewTabs value={lpFilter} items={viewItems} onChange={setLpFilter} label="LP 保存视图" />
-          <div className="segmented"><button className={lpMode === "board" ? "active" : ""} type="button" onClick={() => setLpMode("board")}>看板</button><button className={lpMode === "table" ? "active" : ""} type="button" onClick={() => setLpMode("table")}>表格</button></div>
-        </div>
-        {visibleLp.length === 0 ? <EmptyState title="当前视图没有 LP" detail={emptyLpDetail} action={<button className="primary-button" type="button" onClick={openLpCreate}><Plus size={16} /> 创建 LP</button>} /> : lpMode === "board" ? (
-          <section className="kanban-board">
-            {lpStages.filter((stage) => lpFilter !== "complete" || stage === "完成").map((stage) => (
-              <article key={stage}>
-                <header><span className={`kanban-dot ${stageTone(stage)}`} aria-hidden="true" /><h2>{stage}</h2><strong>{visibleLp.filter((item) => item.stage === stage).length}</strong></header>
-                {visibleLp.filter((item) => item.stage === stage).map((item) => {
-                  const student = studentById(item.studentId);
-                  const publishedDay = lpPublishedDay(item);
-                  return <div className="kanban-card" key={item.id}>
-                    <p>{student?.name}</p>
-                    <h3>{item.title}</h3>
-                    <span>{item.workflowType ?? "历史 LP"} · 截止：{item.due}</span>
-                    <div className="card-tags"><StatusPill tone={stageTone(item.stage)}>{item.stage}</StatusPill>{item.resultStatus && <StatusPill tone={item.resultStatus.includes("成功") ? "green" : item.resultStatus.includes("失败") ? "red" : "amber"}>{item.resultStatus}</StatusPill>}{publishedDay && <StatusPill tone="purple">{publishedDay}</StatusPill>}{item.needsParentFollowUp && <StatusPill tone="red">家长跟进</StatusPill>}{item.needsTeacherPrep && <StatusPill tone="blue">老师备课</StatusPill>}</div>
-                    {trialIntakeDetails(item)}
-                    {resultControl(item)}
-                    {stageControls(item)}
-                  </div>;
-                })}
-              </article>
-            ))}
-          </section>
-        ) : (
+      {canReadWecomDrafts && <Suspense fallback={null}><WecomLpDraftWorkspace
+        key={sessionOperator}
+        rangeFilter={{
+          resultKey: wecomDraftResultKey,
+          onCountChange: setWecomDraftResult,
+          value: { from: activeTrialLedgerView.requestedFrom, to: activeTrialLedgerView.requestedTo, query: activeTrialLedgerView.query, scheduleMatch: activeTrialLedgerView.scheduleMatch },
+          onChange: (range) => updateTrialLedgerView({ requestedFrom: range.from, requestedTo: range.to, query: range.query, scheduleMatch: range.scheduleMatch }),
+        }}
+        timeDisplay={{ timezone: WECOM_HANDOVER_TIMEZONE, label: timezoneLabel(WECOM_HANDOVER_TIMEZONE, displayPreferences.language), formatTime: (value) => formatInstant(new Date(value), WECOM_HANDOVER_TIMEZONE, displayPreferences) }}
+        students={readableScopedStudents}
+        expectedVersions={{ students: studentsShared.version, lpItems: lpShared.version, tasks: tasksShared.version, files: filesShared.version }}
+        fieldOptions={{
+          responsibleOperationsOptions: operationsOwnerFormOptions(currentOperator).map((value) => ({ value })),
+          teacherOptions: recordTeachers.map((teacher) => ({ value: teacher.name, label: teacher.name })),
+          subjectOptions: courses.map((course) => ({ value: course.name })),
+          timezoneOptions: timezoneOptions.map((option) => ({ value: option.id, label: option.label })),
+          plannerOptions: [{ value: "Tara", label: "龙老师" }, { value: "Eileen" }, { value: "Abby" }],
+        }}
+        Dialog={Dialog}
+        notify={notify}
+        onCommitted={(body) => {
+          studentsShared.applyRemote(body.studentsRow as RemoteStateRow<Student[]>);
+          lpShared.applyRemote(body.lpItemsRow as RemoteStateRow<LpItem[]>);
+          tasksShared.applyRemote(body.tasksRow as RemoteStateRow<Task[]>);
+          filesShared.applyRemote(body.filesRow as RemoteStateRow<FileRecord[]>);
+          showCommittedLpView(body.lpItemId);
+          setSelectedStudentId(body.studentId);
+        }}
+      /></Suspense>}
+      {legacyLpItems.length > 0 && <section className="panel collection-shell">
+        <div className="view-bar"><ViewTabs value={lpFilter} items={viewItems} onChange={setLpFilter} label="LP 保存视图" /></div>
+        {visibleLp.length === 0 ? <EmptyState title="当前视图没有 LP" detail={emptyLpDetail} action={<button className="primary-button" type="button" onClick={openLpCreate}><Plus size={16} /> 创建 LP</button>} /> : (
           <div className="collection-main">
             <div className="collection-head lp-grid-row"><span>学生 / 计划</span><span>类型</span><span>阶段</span><span>截止时间</span><span>操作</span></div>
             <div className="collection-viewport">
@@ -8972,7 +9126,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             </div>
           </div>
         )}
-      </section>
+      </section>}
     </>;
   };
 
@@ -9169,7 +9323,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               </button>
               <div className="preview-header">
                 <div>
-                  <p className="eyebrow">异常记录</p>
                   <h2>
                     {selectedOperation.type} · {operationStudent.name}
                   </h2>
@@ -10799,7 +10952,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               </button>
               <div className="preview-header">
                 <div>
-                  <p className="eyebrow">发送前预览</p>
                   <h2>{selectedMessage.kind}</h2>
                 </div>
                 <StatusPill
@@ -11010,7 +11162,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         {canUseAdminScope ? <JiaowubaoAuthorityStatusPanel status={jiaowubaoAuthorityStatus} /> : null}
         {canUseAdminScope ? <section className="panel import-preview-panel">
           <div className="panel-header">
-            <div><h2>学生正式导入</h2><small>学生总表建档；不活跃且无课时不导入；教务宝补充课时与课包。</small></div>
+            <div><h2>学生正式导入</h2></div>
             <div className="toolbar-actions">
               <button className="secondary-button" type="button" disabled={studentImportBusy} onClick={() => void previewStudentImport()}>{studentImportBusy ? "正在预检…" : "读取最新总表与教务宝"}</button>
               <button className="primary-button" type="button" disabled={studentImportBusy || !studentImportPreview?.canCommit} onClick={commitStudentImport}>确认正式导入</button>
@@ -11062,7 +11214,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           {studentIdentityReviewCandidates?.length ? <section className="teacher-identity-resolution-list" aria-labelledby="student-identity-review-title">
             <div>
               <h3 id="student-identity-review-title">学生身份逐条人工确认</h3>
-              <small>候选只用于补充教务宝资料；腾讯总表学生无需关联即可导入。当前确认仍由服务器和数据库按严格规则重新核对来源版本、来源行及学生版本。</small>
             </div>
             {studentIdentityReviewCandidates.map((candidate) => <article key={candidate.candidateKey}>
               <div>
@@ -11094,7 +11245,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           {studentIdentityManualReview ? <section className="teacher-identity-resolution-list" aria-labelledby="student-identity-manual-title">
             <div>
               <h3 id="student-identity-manual-title">剩余教务宝资料手工配对（可选）</h3>
-              <small>这里只用于为总表学生补充教务宝资料，不影响学生建档。提交时仍会按服务器当前审核规则核对；只提交当前版本绑定的 opaque token 和合并/新建决定，不会提交来源行或学生 ID。</small>
             </div>
             <article>
               <div>
@@ -11249,7 +11399,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             {teacherImportPreview.subjectResolutions?.length ? <section className="teacher-identity-resolution-list" aria-labelledby="teacher-subject-resolution-title">
               <div>
                 <h3 id="teacher-subject-resolution-title">科目行归属待确认</h3>
-                <p>只能分配到当前工作簿 roster 的明确行，或明确忽略；不允许输入姓名或自由文本。</p>
               </div>
               {teacherImportPreview.subjectResolutions.map((resolution) => <article key={`${resolution.workbook}:${resolution.subjectRef.sourceRow}:${resolution.sheetName}`}>
                 <div>
@@ -11373,7 +11522,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           <aside className="panel source-panel">
             <div className="panel-header">
               <div>
-                <p className="eyebrow">外部来源</p>
                 <h2>当前管线与历史记录</h2>
               </div>
               <StatusPill
@@ -11487,6 +11635,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             </>
           }
         />
+        <JiaowubaoHourDiscrepanciesPanel />
         <section className="report-grid">
           <ReportCard
             value={`${completed}/${reportTasks.length}`}
@@ -12140,11 +12289,21 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           )}
         </section>
         <Suspense fallback={<section className="panel" aria-busy="true">正在加载教材库…</section>}>
-          <ClassroomMaterialsPanel teachers={teachers.map(({ id, name }) => ({ id, name }))} selectedClassroom={roomBooking && !historicalRoom && !roomClosed ? { bookingId: roomBooking.id, occurrenceId: roomBooking.occurrenceKey, sourceDate: roomBooking.sourceDate } : undefined} notify={notify} />
+          <ClassroomMaterialsPanel key={currentOperator} teachers={teachers.map(({ id, name }) => ({ id, name }))} viewAsTeacher={canUseAdminScope && isTeacherView ? currentOperator : undefined} selectedClassroom={roomBooking && !historicalRoom && !roomClosed ? { bookingId: roomBooking.id, occurrenceId: roomBooking.occurrenceKey, sourceDate: roomBooking.sourceDate } : undefined} notify={notify} />
         </Suspense>
       </>
     );
   };
+
+  const renderResources = () => (
+    <>
+      <ViewHeading eyebrow="教学资料" title={displayTerm("资源", displayPreferences.language)} />
+      <p className="inline-note">{isAdminView ? "按年级整理教材，再通过文件夹或单份教材授权给老师。" : "这里显示已授权给你的教材。进入课堂后，点击“课堂资料”即可选用。"}</p>
+      <Suspense fallback={<section className="panel" aria-busy="true">正在加载教材库…</section>}>
+        <ClassroomMaterialsPanel key={currentOperator} teachers={teachers.map(({ id, name }) => ({ id, name }))} viewAsTeacher={canUseAdminScope && isTeacherView ? currentOperator : undefined} notify={notify} />
+      </Suspense>
+    </>
+  );
 
   const renderAccounts = () => (
     <>
@@ -12166,7 +12325,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           accountPasswordResetCommandRef.current = null;
           setModal("accountPasswordReset");
         }}
-        onViewAccount={(account: AccountDirectoryRecord) => switchOperator(account.account_name, account.account_role)}
+        onViewAccount={(account: AccountDirectoryRecord) => { void switchAccountIdentity(account.account_id).catch((error: unknown) => notify(error instanceof Error ? error.message : "切换账号失败。")); }}
       />
     </>
   );
@@ -12181,6 +12340,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     switch (active) {
       case "dashboard":
         return renderDashboard();
+      case "resources":
+        return renderResources();
       case "students":
         return renderStudents();
       case "teachers":
@@ -12907,7 +13068,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     const data = new FormData(event.currentTarget);
     let parsedLp: ReturnType<typeof parseLpWorkflowFormData>;
     try {
-      parsedLp = parseLpWorkflowFormData(data);
+      parsedLp = (await import("@/app/lp-workflow-fields")).parseLpWorkflowFormData(data);
     } catch (error) {
       notify(error instanceof Error ? error.message : "LP 表单内容无效");
       return;
@@ -13054,6 +13215,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             clearDirectEnrollmentPendingCommands(directEnrollmentStorage, sessionOperator);
           }
           addAudit("创建学生直报 LP", `${workflowStudent.name} · ${subject} · ${purchasedHours}+${bonusHours}`, "green");
+          showCommittedLpView(body.lpItemId);
           setSelectedStudentId(studentId);
           setModal(null);
           setActive("lp");
@@ -13115,6 +13277,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         const committedStudentId = typeof body.studentId === "string" ? body.studentId : studentId;
         lpAtomicCommandKeysRef.current = removeLpAtomicPendingCommand(lpAtomicCommandKeysRef.current.values(), intent);
         persistLpAtomicPendingCommands(directEnrollmentStorage, sessionOperator, lpAtomicCommandKeysRef.current.values());
+        showCommittedLpView(body.lpItemId);
         setSelectedStudentId(committedStudentId);
         setModal(null);
         setActive("lp");
@@ -14325,7 +14488,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           {visibleNavigation.some((item) => item.group === "work") && <p>{displayTerm("学生与教务", displayPreferences.language)}</p>}
           {visibleNavigation.filter((item) => item.group === "work").map((item) => {
             const Icon = item.icon;
-            return <button className={active === item.id ? "nav-item active" : "nav-item"} type="button" aria-label={item.label} title={item.label} aria-current={active === item.id ? "page" : undefined} key={item.id} onClick={() => setActive(item.id)}><Icon size={18} /><span>{item.label}</span>{item.id === "dashboard" && <b>{scopedTasks.filter((task) => task.status !== "done").length}</b>}</button>;
+            return <button className={active === item.id ? "nav-item active" : "nav-item"} type="button" aria-label={item.label} title={item.label} aria-current={active === item.id ? "page" : undefined} key={item.id} onClick={() => setActive(item.id)}><Icon size={18} /><span>{item.label}</span>{item.id === "dashboard" && <b>{visibleTasks.filter((task) => task.status !== "done").length}</b>}</button>;
           })}
           {visibleNavigation.some((item) => item.group === "support") && <p>{displayTerm("运营与系统", displayPreferences.language)}</p>}
           {visibleNavigation.filter((item) => item.group === "support").map((item) => {
@@ -14356,18 +14519,9 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               </button>
               {operatorMenuOpen ? <section className="operator-menu" role="menu" aria-label={interfaceText.switchView}>
                 <header><span>{interfaceText.switchView}</span></header>
-                <div className="operator-menu-list">
-                  {operatorOptions.map((operator) => {
-                    const profile = operatorProfile(operator, teacherOperatorNames);
-                    const selected = operator === currentOperator;
-                    return <button className={selected ? "operator-menu-item selected" : "operator-menu-item"} type="button" role="menuitemradio" aria-checked={selected} key={operator} onClick={() => { requestOperatorSwitch(operator); setOperatorMenuOpen(false); }}>
-                      <Avatar initials={operator === "Nixon" || operator === DEMO_LIMITED_ADMIN_USER ? "AD" : operator.slice(0, 2).toUpperCase()} tone={profile.tone} />
-                      <span className="operator-menu-copy"><strong>{operatorLabel(operator)}</strong><small>{profile.role}</small></span>
-                      {selected ? <Check size={15} aria-hidden="true" /> : null}
-                    </button>;
-                  })}
-                </div>
+                {canSwitchIdentity && <div className="operator-menu-list"><AccountIdentityPicker user={currentOperator} role={initialRole} onError={notify} /></div>}
                 <footer className="operator-menu-footer">
+                  {impersonator && <button type="button" onClick={() => { void switchAccountIdentity(null).catch((error: unknown) => notify(error instanceof Error ? error.message : "返回管理员失败。")); }}>返回管理员</button>}
                   <button className="operator-password" type="button" onClick={() => { setModal("accountPasswordChange"); setOperatorMenuOpen(false); }}><KeyRound size={15} aria-hidden="true" />{displayPreferences.language === "en-AU" ? "Change password" : "修改密码"}</button>
                   <button className="operator-preferences" type="button" onClick={() => { setDisplayPreferencesOpen(true); setOperatorMenuOpen(false); }}><Settings size={15} aria-hidden="true" />{interfaceText.profilePreferences}</button>
                   <button className="operator-logout" type="button" disabled={logoutBusy} onClick={() => void logout()}><LogOut size={15} aria-hidden="true" />{logoutBusy ? (displayPreferences.language === "en-AU" ? "Signing out" : "正在退出") : interfaceText.logOut}</button>
@@ -14388,12 +14542,13 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
 
       {mobileMenuOpen && <div className="mobile-nav-backdrop" role="presentation" onMouseDown={() => setMobileMenuOpen(false)}>
         <section className="mobile-nav-drawer" id="mobile-function-menu" role="dialog" aria-modal="true" aria-label={displayPreferences.language === "en-AU" ? "All functions" : "全部功能"} onMouseDown={(event) => event.stopPropagation()}>
-          <header><div><p className="eyebrow">{displayPreferences.language === "en-AU" ? "ALL FUNCTIONS" : "全部功能"}</p><h2>{displayPreferences.language === "en-AU" ? "Where to work" : "去哪里处理工作"}</h2></div><IconButton label={displayPreferences.language === "en-AU" ? "Close menu" : "关闭功能菜单"} onClick={() => setMobileMenuOpen(false)}><X size={19} /></IconButton></header>
-          <label className="mobile-operator-picker"><span>{interfaceText.currentView}</span><select value={currentOperator} onChange={(event) => requestOperatorSwitch(event.target.value)} aria-label={displayPreferences.language === "en-AU" ? "Switch current operator" : "切换当前操作人"}>{operatorOptions.map((operator) => <option value={operator} key={operator}>{operatorLabel(operator)} · {operatorProfile(operator, teacherOperatorNames).role}</option>)}</select></label>
+          <header><div><h2>{displayPreferences.language === "en-AU" ? "Where to work" : "去哪里处理工作"}</h2></div><IconButton label={displayPreferences.language === "en-AU" ? "Close menu" : "关闭功能菜单"} onClick={() => setMobileMenuOpen(false)}><X size={19} /></IconButton></header>
+          {canSwitchIdentity && <AccountIdentityPicker user={currentOperator} role={initialRole} onError={notify} />}
+          {impersonator && <button className="secondary-button" type="button" onClick={() => { void switchAccountIdentity(null).catch((error: unknown) => notify(error instanceof Error ? error.message : "返回管理员失败。")); }}>返回管理员</button>}
           <div className="mobile-nav-grid">
             {visibleNavigation.map((item) => {
               const Icon = item.icon;
-              return <button className={active === item.id ? "active" : ""} type="button" aria-label={item.id === "ava-calendar" ? item.label : undefined} aria-current={active === item.id ? "page" : undefined} key={item.id} onClick={() => navigateMobile(item.id)}><Icon size={20} /><span><strong>{item.label}</strong><small>{displayTerm(item.group === "work" ? "学生与教务" : "运营与系统", displayPreferences.language)}</small></span><ChevronRight size={16} /></button>;
+              return <button className={active === item.id ? "active" : ""} type="button" aria-label={item.id === "ava-calendar" ? item.label : undefined} aria-current={active === item.id ? "page" : undefined} key={item.id} onClick={() => navigateMobile(item.id)}><Icon size={20} /><span><strong>{item.label}</strong></span><ChevronRight size={16} /></button>;
             })}
           </div>
           <button className="mobile-password-button" type="button" onClick={() => { setModal("accountPasswordChange"); setMobileMenuOpen(false); }}><KeyRound size={18} aria-hidden="true" />{displayPreferences.language === "en-AU" ? "Change password" : "修改密码"}</button>
@@ -14404,7 +14559,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
 
       {displayPreferencesOpen && <div className="dialog-backdrop display-preferences-backdrop" role="presentation" onMouseDown={() => setDisplayPreferencesOpen(false)}>
         <section className="dialog display-preferences-dialog" role="dialog" aria-modal="true" aria-labelledby="display-preferences-title" onMouseDown={(event) => event.stopPropagation()}>
-          <header className="dialog-header"><div><p className="eyebrow">{displayPreferences.language === "en-AU" ? "PERSONAL DISPLAY" : "个人显示设置"}</p><h2 id="display-preferences-title">{interfaceText.profilePreferences}</h2></div><IconButton label={interfaceText.close} onClick={() => setDisplayPreferencesOpen(false)}><X size={18} /></IconButton></header>
+          <header className="dialog-header"><div><h2 id="display-preferences-title">{interfaceText.profilePreferences}</h2></div><IconButton label={interfaceText.close} onClick={() => setDisplayPreferencesOpen(false)}><X size={18} /></IconButton></header>
           <div className="display-preferences-grid">
             <label>{interfaceText.language}<select value={displayPreferences.language} onChange={(event) => updateDisplayPreferences({ language: event.target.value as DisplayPreferences["language"] })}><option value="zh-CN">{interfaceText.chinese}</option><option value="en-AU">{interfaceText.english}</option></select></label>
             <label>{interfaceText.timezone}<select value={displayPreferences.timezone} onChange={(event) => updateDisplayPreferences({ timezone: cleanTimezone(event.target.value) })}>{timezoneOptions.map((option) => <option value={option.id} key={option.id}>{displayPreferences.language === "en-AU" ? option.en : option.zh}</option>)}</select></label>
@@ -14490,7 +14645,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           <label>关联学生<input value={studentModalTargetStudent.name} disabled /></label>
           <label>FU 分类<select name="fuCategory" defaultValue="parent_communication">{FU_ATTACHMENT_CATEGORIES.map((category) => <option value={category} key={category}>{FU_ATTACHMENT_CATEGORY_LABELS[category]}</option>)}</select></label>
           <label className="span-2">记录名称<input name="title" defaultValue="家长沟通记录" required /></label>
-          <label className="span-2 upload-field">图片文件<input name="attachment" type="file" accept="image/png,image/jpeg,image/webp" required /><small>支持 PNG、JPG、WebP，最多 4MB。文件使用现有私有存储和学生权限范围。</small></label>
+          <label className="span-2 upload-field">图片文件<input name="attachment" type="file" accept="image/png,image/jpeg,image/webp" required /><small>支持 PNG、JPG、WebP，最多 4MB。</small></label>
           <footer><button className="secondary-button" type="button" disabled={evidenceUploadBusy} onClick={() => setModal(null)}>取消</button><button className="primary-button" type="submit" disabled={evidenceUploadBusy}><FilePlus2 size={16} /> {evidenceUploadBusy ? "正在上传…" : "上传并归档"}</button></footer>
         </form>
       </Dialog>}
@@ -14535,12 +14690,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         </form>
       </Dialog>}
 
-      {modal === "legacyTaskDeadline" && legacyTaskDeadlineDraft && <Dialog title={legacyTaskDeadlineDraft.dueAt ? "调整历史任务截止时间" : "补充历史任务截止时间"} onClose={() => { if (!legacyTaskDeadlineBusy) { setLegacyTaskDeadlineDraft(null); setModal(null); } }}>
+      {modal === "legacyTaskDeadline" && legacyTaskDeadlineDraft && <Dialog title={legacyTaskDeadlineDraft.dueAt ? "调整待办截止时间" : "补充待办截止时间"} onClose={() => { if (!legacyTaskDeadlineBusy) { setLegacyTaskDeadlineDraft(null); setModal(null); } }}>
         <form className="form-grid" onSubmit={submitLegacyTaskDeadline}>
           <div className="form-notice span-2"><CircleAlert size={16} /> 请输入准确截止时间。</div>
           <label className="span-2">任务<input value={legacyTaskDeadlineDraft.title} disabled /></label>
-          <label className="span-2">截止时间（墨尔本）<input name="melbourneDateTime" type="datetime-local" data-dialog-autofocus="true" defaultValue={legacyTaskDeadlineDraft.dueAt && Number.isFinite(Date.parse(legacyTaskDeadlineDraft.dueAt)) ? dateTimeValueInTimezone(new Date(legacyTaskDeadlineDraft.dueAt), "Australia/Melbourne") : currentDateTimeValueInTimezone("Australia/Melbourne")} required /><small>按墨尔本时间保存。</small></label>
-          <footer><button className="secondary-button" type="button" disabled={legacyTaskDeadlineBusy} onClick={() => { setLegacyTaskDeadlineDraft(null); setModal(null); }}>取消</button><button className="primary-button" type="submit" disabled={legacyTaskDeadlineBusy}><Clock3 size={16} /> {legacyTaskDeadlineBusy ? "正在保存…" : "保存准确时间"}</button></footer>
+          <label className="span-2">待办截止时间（墨尔本）<input name="melbourneDateTime" type="datetime-local" data-dialog-autofocus="true" defaultValue={legacyTaskDeadlineDraft.dueAt && Number.isFinite(Date.parse(legacyTaskDeadlineDraft.dueAt)) ? dateTimeValueInTimezone(new Date(legacyTaskDeadlineDraft.dueAt), "Australia/Melbourne") : ""} required /></label>
+          <footer><button className="secondary-button" type="button" disabled={legacyTaskDeadlineBusy} onClick={() => { setLegacyTaskDeadlineDraft(null); setModal(null); }}>取消</button><button className="primary-button" type="submit" disabled={legacyTaskDeadlineBusy}><Clock3 size={16} /> {legacyTaskDeadlineBusy ? "正在保存…" : "保存截止时间"}</button></footer>
         </form>
       </Dialog>}
 

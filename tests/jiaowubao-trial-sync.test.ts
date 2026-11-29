@@ -205,14 +205,24 @@ test("derives linked LP evidence and the complete handbook task chain from raw J
   assert.equal((lp.trialSchedule as Record<string, unknown>).sourceRevision, command.snapshotRevision);
   assert.equal((lp.trialSchedule as Record<string, unknown>).studentName, "Heather孙晓琳");
   assert.equal((lp.trialSchedule as Record<string, unknown>).teacherName, "Zara Baker");
+  assert.equal((lp.trialSchedule as Record<string, unknown>).durationMinutes, 60);
+  assert.equal((lp.trialSchedule as Record<string, unknown>).sharedAccountLabel, "试听学员A");
+  assert.equal((lp.trialSchedule as Record<string, unknown>).sharedAccountLetter, "a");
+  assert.equal((lp.fields as Record<string, unknown>).assignedTeacher, "Zara Baker");
+  assert.equal((lp.fields as Record<string, unknown>).trialDurationMinutes, 60);
   const jwbTasks = projection.nextTasks.filter((task) => task.ruleKey?.startsWith("trial.jiaowubao."));
   assert.deepEqual(jwbTasks.map((task) => task.ruleKey).sort(), [
     "trial.jiaowubao.lp-finalize-tomorrow-n3",
     "trial.jiaowubao.lp-materials-n2",
     "trial.jiaowubao.payment-n2",
     "trial.jiaowubao.prep-n1",
+    "trial.jiaowubao.request-follow-up-n3",
     "trial.jiaowubao.today",
   ]);
+  const review = jwbTasks.find((task) => task.ruleKey === "trial.jiaowubao.request-follow-up-n3")!;
+  assert.equal(review.dueAt, "2026-08-31T08:00:00.000Z");
+  assert.deepEqual(review.trialRequestFollowUpRules, ["trial.manual-request.writing", "trial.manual-request.paper-send"]);
+  assert.notEqual(review.status, "done");
   assert.ok(jwbTasks.every((task) => task.requestAnchorBookingId === "LP-TRIAL-1"));
   assert.equal(jwbTasks.find((task) => task.ruleKey === "trial.jiaowubao.payment-n2")?.owner, "Tara");
   assert.equal(projection.nextTasks.find((task) => task.id === "TASK-MANUAL-24H")?.status, "done");
@@ -233,6 +243,90 @@ test("discovers the same unambiguous references without any browser-supplied pai
     matchedAt: "2026-08-28T03:00:00.000Z",
   });
   assert.deepEqual(projection.references, command.matches);
+});
+
+test("archived students never enter a trial sync batch through title or screenshot evidence", () => {
+  for (const importArchived of [true, "true"]) {
+    for (const pinned of [false, true]) {
+      const rows = fixtureRows();
+      const students = rows.find((entry) => entry.entity === "students")!.payload as Record<string, unknown>[];
+      students[0]!.importArchived = importArchived;
+      const lp = (rows.find((entry) => entry.entity === "lpItems")!.payload as Record<string, unknown>[])[0]!;
+      if (pinned) lp.trialScheduleReview = { source: "screenshot-review", eventId: rawEvent.eventId };
+      const input = {
+        rows,
+        rawEvents: [rawEvent],
+        snapshotRevision: command.snapshotRevision,
+        matchedAt: "2026-08-28T03:00:00.000Z",
+      };
+      const projection = prepareJiaowubaoTrialSyncProjection(input);
+      assert.deepEqual(projection.references, []);
+      assert.deepEqual(projection.nextLpItems, [lp]);
+      assert.deepEqual(projection.nextTasks, rows.find((entry) => entry.entity === "tasks")!.payload);
+      assert.throws(() => prepareJiaowubaoTrialSyncProjection({ ...input, references: command.matches }), /不能再无歧义匹配/);
+    }
+  }
+});
+
+test("server projection uses the normal trial arranged teacher to disambiguate source lessons", () => {
+  const rows = fixtureRows();
+  const lp = (rows.find((entry) => entry.entity === "lpItems")!.payload as Record<string, unknown>[])[0]!;
+  lp.fields = { ...(lp.fields as Record<string, unknown>), assignedTeacher: "Zara Baker" };
+  const projection = prepareJiaowubaoTrialSyncProjection({
+    rows, references: command.matches, snapshotRevision: revision, matchedAt: "2026-08-28T03:00:00.000Z",
+    rawEvents: [rawEvent, { ...rawEvent, eventId: "evt-other-teacher", sourceTeacherLabel: "Grace Lin" }],
+  });
+  assert.deepEqual(projection.references, command.matches);
+  assert.equal((projection.nextLpItems[0]!.fields as Record<string, unknown>).assignedTeacher, "Zara Baker");
+});
+
+test("server projection rejects both direct and title-only browser selections while their source lessons remain ambiguous", () => {
+  const titleOnly = { ...rawEvent, eventId: "evt-title-only", sourceParticipants: [{ memberId: "shared-member", label: "试听学员A" }] };
+  const input = { rows: fixtureRows(), rawEvents: [titleOnly, rawEvent], snapshotRevision: revision, matchedAt: "2026-08-28T03:00:00.000Z" };
+  const projection = prepareJiaowubaoTrialSyncProjection(input);
+  assert.deepEqual(projection.references, []);
+  assert.throws(() => prepareJiaowubaoTrialSyncProjection({ ...input, references: command.matches }), /不能再无歧义匹配/);
+  assert.throws(() => prepareJiaowubaoTrialSyncProjection({ ...input, references: [{ ...command.matches[0], eventId: titleOnly.eventId }] }), /不能再无歧义匹配/);
+});
+
+test("server projection disambiguates a shared-account trial without preferring the student's regular member lesson", () => {
+  const rows = fixtureRows();
+  const lp = (rows.find((entry) => entry.entity === "lpItems")!.payload as Record<string, unknown>[])[0]!;
+  lp.fields = { ...(lp.fields as Record<string, unknown>), assignedTeacher: "Zara Baker" };
+  const projection = prepareJiaowubaoTrialSyncProjection({
+    rows, references: command.matches, snapshotRevision: revision, matchedAt: "2026-08-28T03:00:00.000Z",
+    rawEvents: [
+      { ...rawEvent, eventId: "evt-regular", courseName: "Year 9 English", sourceTeacherLabel: "Grace Lin" },
+      { ...rawEvent, sourceParticipants: [{ memberId: "shared-member", label: "试听学员A" }] },
+    ],
+  });
+  assert.deepEqual(projection.references, command.matches);
+});
+
+test("server projection retains original candidate competition after arranged-teacher narrowing", () => {
+  const rows = fixtureRows();
+  const students = rows.find((entry) => entry.entity === "students")!.payload as Record<string, unknown>[];
+  students.push({ id: "STU-OTHER", name: "Casey李同学", owner: "Ella", planner: "Tara" });
+  const lpItems = rows.find((entry) => entry.entity === "lpItems")!.payload as Record<string, unknown>[];
+  lpItems[0]!.fields = { ...(lpItems[0]!.fields as Record<string, unknown>), assignedTeacher: "Zara Baker" };
+  lpItems.push({ id: "LP-OTHER", studentId: "STU-OTHER", workflowType: "试听 LP", stage: "待跟进", fields: { assignedTeacher: "Grace Lin" } });
+  const competing = { ...rawEvent, eventId: "evt-competing", courseName: "English - Casey李同学试听", sourceTeacherLabel: "Grace Lin" };
+  const input = { rows, rawEvents: [rawEvent, competing], snapshotRevision: revision, matchedAt: "2026-08-28T03:00:00.000Z" };
+  assert.deepEqual(prepareJiaowubaoTrialSyncProjection(input).references, command.matches);
+  assert.throws(() => prepareJiaowubaoTrialSyncProjection({ ...input, references: [{ lpItemId: "LP-OTHER", eventId: competing.eventId, startsAt: competing.startsAt }] }), /不能再无歧义匹配/);
+});
+
+test("cancelled trial LPs are preserved and excluded from sync references", () => {
+  const rows = fixtureRows();
+  const lp = (rows.find((entry) => entry.entity === "lpItems")!.payload as Record<string, unknown>[])[0]!;
+  lp.resultStatus = "已取消";
+  lp.trialScheduleReview = { source: "screenshot-review", eventId: rawEvent.eventId };
+  const input = { rows, rawEvents: [rawEvent], snapshotRevision: command.snapshotRevision, matchedAt: "2026-08-28T03:00:00.000Z" };
+  const projection = prepareJiaowubaoTrialSyncProjection(input);
+  assert.deepEqual(projection.references, []);
+  assert.deepEqual(projection.nextLpItems, [lp]);
+  assert.deepEqual(projection.nextTasks, rows.find((entry) => entry.entity === "tasks")!.payload);
+  assert.throws(() => prepareJiaowubaoTrialSyncProjection({ ...input, references: command.matches }), /不能再无歧义匹配/);
 });
 
 test("an explicit LP paid flag keeps the Jiaowubao payment reminder closed", () => {

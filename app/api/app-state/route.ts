@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
+import { privateJsonResponse } from "@/lib/private-json-response";
 
 import { DEMO_COOKIE_NAME, getCurrentDemoSession } from "@/lib/demo-auth";
 import {
@@ -22,6 +23,7 @@ import { assertJiaowubaoPayrollAuthority, JiaowubaoPayrollAuthorityError } from 
 import {
   getOpsSources,
   getOpsState,
+  getOpsVersions,
   OpsStoreError,
   putOpsState,
 } from "@/lib/ops-store";
@@ -61,17 +63,11 @@ export async function GET(request: NextRequest) {
 
   try {
     if (request.nextUrl.searchParams.get("mode") === "versions") {
-      // Scope and versions must come from the same ops_state statement. A
-      // separate versions RPC can race an ownership/archive change and make a
-      // client believe its managed-exam projection is current when it is not.
-      const rows = await getOpsState();
-      const access = buildOpsAccessContext(rows, context.actor, context.fullAdmin, context.identity);
-      const versions = rows.map((row) => ({
-        entity: row.entity,
-        version: row.version,
-        updated_at: row.updated_at,
-        updated_by: row.updated_by,
-      }));
+      // Entity visibility uses the freshly resolved signed identity, not record
+      // relationships. The metadata RPC reads all versions in one statement;
+      // actual scoped data and managed projections still share one read below.
+      const versions = await getOpsVersions();
+      const access = buildOpsAccessContext([], context.actor, context.fullAdmin, context.identity);
       return noStore({ versions: filterOpsVersions(versions, access) });
     }
 
@@ -109,12 +105,12 @@ export async function GET(request: NextRequest) {
       ? managedTrialPaymentStudentProjectionSnapshot(rows, access)
       : undefined;
 
-    return noStore({
+    return privateJsonResponse({
       rows: visibleRows,
       sources,
       ...(managedExamSnapshot ? { managedExamSnapshot } : {}),
       ...(managedTrialPaymentSnapshot ? { managedTrialPaymentSnapshot } : {}),
-    });
+    }, request);
   } catch {
     const message = "共享数据读取失败。";
     return noStore({ error: message }, 503);
@@ -194,7 +190,7 @@ export async function PUT(request: NextRequest) {
       actor: context.actor,
       scopeVersions,
     });
-    return noStore({ row: filterOpsStateRows(saved, access)[0] });
+    return privateJsonResponse({ row: filterOpsStateRows(saved, access)[0] }, request);
   } catch (error) {
     if (error instanceof JiaowubaoPayrollAuthorityError) {
       return noStore({ error: "教务宝课时或老师、学生映射需要重新核对，请刷新后重试。" }, 409);

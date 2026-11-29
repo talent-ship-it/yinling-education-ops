@@ -91,7 +91,7 @@ test("makes university major and year conditional rather than adding unconfirmed
   assert.equal(year?.requirement, "university-only");
 });
 
-test("aligns every dedicated workflow with the confirmed Tencent templates", () => {
+test("trial and direct-enrollment handovers use their confirmed fields and hour controls", () => {
   const trialKeys = fieldKeys("试听 LP");
   for (const key of ["assignedTeacher", "subject", "oneSentenceDescription", "locationTimezone", "contactPerson", "timeMentioned", "preferredTime", "studentNameKnown", "trialPaymentMethod"]) {
     assert.ok(trialKeys.includes(key as never));
@@ -105,12 +105,15 @@ test("aligns every dedicated workflow with the confirmed Tencent templates", () 
   assert.equal(directSchema.fields.find((field) => field.key === "purchasedHours")?.min, 0);
   assert.equal(directSchema.fields.find((field) => field.key === "bonusHours")?.min, 0);
 
+});
+
+test("dedicated LP handovers retain source time and optional document sections", () => {
   const expected = {
-    "老师新 LP": ["teacher", "subject", "documentUrl", "additionalNotes", "basicInfo", "studentFoundation", "learningGoal", "recommendedResources", "teachingLanguage", "firstLessonContent", "lessonSchedule", "comments"],
-    "老师 LP 修改": ["teacher", "subject", "documentUrl", "modificationRequirements"],
-    "换老师试听": ["originalTeacher", "newTeacher", "subject", "changeReason", "trialInformation", "handoverFromTeacher", "materialsAndContentTaught", "recommendedNextContent", "studentStrengthsAndLearningProfile", "lastHomework", "lastLessonRecordingUrl"],
-    "代课 LP": ["originalTeacher", "substituteTeacher", "subject", "coverageStartDate", "coverageEndDate", "additionalNotes", "basicInfo", "studentFoundation", "learningGoal", "allocatedLessonContentAndResources", "teachingLanguage", "comments", "lastHomework", "lastLessonRecordingUrl"],
-    "学生报名交接": ["planner", "coursePackage", "subject", "purchasedHours", "bonusHours", "lessonFrequency", "preferredTime", "coursesAndTeachers", "enrollmentHandoverNotes"],
+    "老师新 LP": ["requestSentAt", "writingRequired", "writingNote", "paperRequired", "paperNote", "teacher", "subject", "documentUrl", "additionalNotes", "basicInfo", "studentFoundation", "learningGoal", "recommendedResources", "teachingLanguage", "firstLessonContent", "lessonSchedule", "comments"],
+    "老师 LP 修改": ["requestSentAt", "teacher", "subject", "documentUrl", "modificationRequirements"],
+    "换老师试听": ["requestSentAt", "originalTeacher", "newTeacher", "subject", "changeReason", "trialInformation", "handoverFromTeacher", "materialsAndContentTaught", "recommendedNextContent", "studentStrengthsAndLearningProfile", "lastHomework", "lastLessonRecordingUrl"],
+    "代课 LP": ["originalTeacher", "substituteTeacher", "subject", "coverageStartDate", "coverageEndDate", "additionalNotes", "basicInfo", "studentFoundation", "learningGoal", "allocatedLessonContentAndResources", "teachingLanguage", "comments", "lastHomework", "lastLessonRecordingUrl", "requestSentAt"],
+    "学生报名交接": ["planner", "coursePackage", "subject", "purchasedHours", "bonusHours", "lessonFrequency", "preferredTime", "coursesAndTeachers", "enrollmentHandoverNotes", "requestSentAt"],
   } as const;
   for (const [type, keys] of Object.entries(expected)) {
     const schema = getLpWorkflowSchema(type as keyof typeof expected);
@@ -170,7 +173,7 @@ test("strictly validates confirmed template fields while accepting legacy stored
   }));
   assert.throws(() => validateLpWorkflowFields("老师新 LP", {
     ...commonFields(), teacher: "A", subject: "Math", additionalNotes: "Encourage", basicInfo: "Year 8", studentFoundation: "Developing", learningGoal: "School results", recommendedResources: "ClassIn folder", teachingLanguage: "English", firstLessonContent: "", lessonSchedule: "Weekly",
-  }), /firstLessonContent is required/);
+  }), /firstLessonContent must be a non-empty string/);
   assert.doesNotThrow(() => validateLpWorkflowFields("代课 LP", {
     ...commonFields(), originalTeacher: "A", substituteTeacher: "B", subject: "English", coverageStartDate: "2026-09-01", coverageEndDate: "2026-09-30", handoverNotes: "Legacy record",
   }));
@@ -179,13 +182,29 @@ test("strictly validates confirmed template fields while accepting legacy stored
   }), /basicInfo is required/);
 });
 
-test("new submissions require the complete current handover template", () => {
+test("new submissions follow the concise handover templates and require a valid intake time", () => {
+  const requestSentAt = "2026-10-21T03:00:00.000Z";
+  assert.doesNotThrow(() => validateCompleteLpWorkflowFields("老师新 LP", {
+    ...commonFields(), requestSentAt, teacher: "A", subject: "Math", writingRequired: true, paperRequired: false,
+  }));
   assert.throws(() => validateCompleteLpWorkflowFields("老师新 LP", {
-    ...commonFields(), teacher: "A", subject: "Math", documentUrl: "https://docs.example/lp",
-  }), /additionalNotes is required/);
+    ...commonFields(), requestSentAt, teacher: "A", subject: "Math", paperRequired: false,
+  }), /writingRequired must be a boolean/);
+  assert.doesNotThrow(() => validateCompleteLpWorkflowFields("换老师试听", {
+    ...commonFields(), requestSentAt, newTeacher: "B", subject: "English", changeReason: "Availability",
+  }));
+  assert.doesNotThrow(() => validateCompleteLpWorkflowFields("老师 LP 修改", {
+    responsibleOperations: "Abby", isUniversityStudent: false, requestSentAt, subject: "English", modificationRequirements: "Change exam content",
+  }));
+  assert.throws(() => validateCompleteLpWorkflowFields("老师 LP 修改", {
+    ...commonFields(), requestSentAt, subject: "English",
+  }), /modificationRequirements is required/);
   assert.throws(() => validateCompleteLpWorkflowFields("换老师试听", {
-    ...commonFields(), originalTeacher: "A", newTeacher: "B", subject: "English", changeReason: "Availability", trialInformation: "Saturday trial",
-  }), /handoverFromTeacher is required/);
+    ...commonFields(), requestSentAt: "invalid", newTeacher: "B", subject: "English", changeReason: "Availability",
+  }), /valid timestamp/);
+  assert.throws(() => validateCompleteLpWorkflowFields("换老师试听", {
+    ...commonFields(), newTeacher: "B", subject: "English", changeReason: "Availability",
+  }), /requestSentAt is required/);
   assert.throws(() => validateCompleteLpWorkflowFields("代课 LP", {
     ...commonFields(), originalTeacher: "A", substituteTeacher: "B", subject: "English", coverageStartDate: "2026-09-01", coverageEndDate: "2026-09-30", handoverNotes: "Legacy only",
   }), /additionalNotes is required/);
@@ -195,7 +214,7 @@ test("new submissions require the complete current handover template", () => {
 });
 
 test("keeps business result independent from stage and restricts it by workflow type", () => {
-  const trialLedgerStatuses = ["试听成功", "试听失败", "有希望报名", "试听未进行", "在读试听成功", "在读试听失败"];
+  const trialLedgerStatuses = ["试听成功", "试听失败", "有希望报名", "试听未进行", "在读试听成功", "在读试听失败", "被家长取消", "NIL", "延迟待安排"];
   assert.deepEqual(TRIAL_LEDGER_RESULT_STATUSES, trialLedgerStatuses);
   assert.deepEqual(allowedLpResultStatuses("试听 LP"), trialLedgerStatuses);
   assert.deepEqual(allowedLpResultStatuses("换老师试听"), trialLedgerStatuses);
@@ -206,7 +225,14 @@ test("keeps business result independent from stage and restricts it by workflow 
     assert.doesNotThrow(() => validateLpResultStatus(type, "已取消"));
     assert.throws(() => validateLpResultStatus(type, "试听成功"), /not valid/);
   }
-  assert.deepEqual(LP_RESULT_STATUSES, ["试听成功", "试听失败", "有希望报名", "试听未进行", "在读试听成功", "在读试听失败", "已完成", "已取消"]);
+  assert.deepEqual(LP_RESULT_STATUSES, [...trialLedgerStatuses, "已完成", "已取消"]);
+  for (const resultStatus of ["被家长取消", "NIL"] as const) {
+    assert.doesNotThrow(() => validateLpResultStatus("试听 LP", resultStatus));
+    assert.doesNotThrow(() => validateLpResultStatus("换老师试听", resultStatus));
+    for (const type of nonTrialTypes) {
+      assert.throws(() => validateLpResultStatus(type, resultStatus), /not valid/);
+    }
+  }
   assert.doesNotThrow(() => validateLpResultStatus("试听 LP", "有希望报名"));
   assert.doesNotThrow(() => validateLpResultStatus("试听 LP", "在读试听成功"));
   assert.doesNotThrow(() => validateLpResultStatus("换老师试听", "试听成功"));
@@ -288,6 +314,27 @@ test("creates an immutable revision without mutating the current workflow or cal
   patch.nested.topic = "mutated outside";
   assert.deepEqual(revised.fields.nested, { topic: "calculus" });
   assert.deepEqual(revised.revisions[0].after.nested, { topic: "calculus" });
+});
+
+test("tracks lesson preparation separately from LP delivery and final completion", () => {
+  const stages = ["已发老师", "待备课确认", "备课完成", "完成"] as const;
+  const firstStage = LP_STAGES.indexOf(stages[0]);
+  assert.deepEqual(LP_STAGES.slice(firstStage), stages);
+
+  let current: LpWorkflowRecord = { ...workflow(), stage: stages[0], resultStatus: "试听未进行" };
+  for (const [index, stage] of stages.slice(1).entries()) {
+    const previous = current;
+    current = changeLpStage(current, stage, {
+      id: `AUD-PREP-${index}`,
+      at: "2026-10-21T00:00:00.000Z",
+      actor: "Synthetic operator",
+    });
+    assert.equal(current.stage, stage);
+    assert.equal(current.resultStatus, "试听未进行");
+    assert.equal(current.audit.length, index + 1);
+    assert.equal(current.audit.at(-1)?.fromStage, previous.stage);
+    assert.equal(current.audit.at(-1)?.toStage, stage);
+  }
 });
 
 test("records every real stage change in the audit history and ignores no-op transitions", () => {

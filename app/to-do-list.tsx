@@ -1,12 +1,13 @@
 "use client";
 
 import React from "react";
-import { Pencil, RotateCcw, X } from "lucide-react";
+import { ChevronRight, Pencil, RotateCcw, X } from "lucide-react";
 
-import { formatCompactTaskDeadline, formatTaskDeadline, isExecutableOpenTask, matchesTaskDeadlineDate, OpsTask, sortTasksByDueAt, statusForDueAt, taskTitlePresentation } from "../lib/ops-tasks";
+import { formatCompactTaskDeadline, formatTaskDeadline, hasAutomaticTaskDeadline, isExecutableOpenTask, matchesTaskDeadlineDate, OpsTask, sortTasksByDueAt, statusForDueAt, taskTitlePresentation } from "../lib/ops-tasks";
+import type { TaskTrialSchedule } from "../lib/task-trial-schedule";
 import { groupTasksByOwner, type TaskOwnerGroup } from "../lib/task-owner-groups";
 
-export const TO_DO_FILTERS = ["all", "today", "试听", "排课", "LP", "考试", "续课", "请假代课"] as const;
+export const TO_DO_FILTERS = ["all", "today", "overdue", "parent-follow-up", "preparation", "试听", "排课", "LP", "考试", "续课", "请假代课"] as const;
 export type ToDoFilter = (typeof TO_DO_FILTERS)[number];
 export type TaskListView = "todo" | "done" | "cannot";
 export type TaskDeadlineTimeZone = string;
@@ -18,6 +19,7 @@ export interface ToDoListProps {
   deadlineTimeZoneLabel: string;
   deadlineTimeFormat?: TaskDeadlineTimeFormat;
   taskTitle?: (task: OpsTask) => string;
+  taskSchedule?: (task: OpsTask) => TaskTrialSchedule | null;
   studentName: (studentId: string) => string | undefined;
   filter: ToDoFilter;
   onFilterChange: (filter: ToDoFilter) => void;
@@ -37,6 +39,9 @@ export interface ToDoListProps {
 const FILTER_LABELS: Record<ToDoFilter, string> = {
   all: "全部",
   today: "今日",
+  overdue: "已逾期",
+  "parent-follow-up": "二要一发",
+  preparation: "备课",
   试听: "试听",
   排课: "排课",
   LP: "LP",
@@ -60,6 +65,25 @@ function happenedToday(value: string | undefined, timeZone: TaskDeadlineTimeZone
   }
 }
 
+function matchesTodayTask(task: OpsTask, view: TaskListView, timeZone: TaskDeadlineTimeZone) {
+  return view === "todo" ? isExecutableOpenTask(task) && task.status === "today" : happenedToday(task.closedAt, timeZone);
+}
+
+function matchesTaskFilter(task: OpsTask, filter: ToDoFilter, view: TaskListView, timeZone: TaskDeadlineTimeZone) {
+  switch (filter) {
+    case "all": return true;
+    case "today": return matchesTodayTask(task, view, timeZone);
+    case "overdue": return view === "todo" && isExecutableOpenTask(task) && task.status === "overdue";
+    case "preparation": return task.ruleKey === "trial.jiaowubao.prep-n1";
+    case "parent-follow-up": return [
+      "trial.manual-request.specified-content", "trial.manual-request.writing",
+      "trial.manual-request.paper-send", "trial.manual-request.paper-receive",
+      "trial.jiaowubao.request-follow-up-n3",
+    ].includes(task.ruleKey ?? "");
+    default: return task.category === filter;
+  }
+}
+
 function filterTasks(tasks: readonly OpsTask[], filter: ToDoFilter, view: TaskListView, timeZone: TaskDeadlineTimeZone) {
   return tasks.filter((task) => {
     const inView = view === "todo"
@@ -68,14 +92,30 @@ function filterTasks(tasks: readonly OpsTask[], filter: ToDoFilter, view: TaskLi
         ? task.status === "done" && task.completionOutcome === "cannot_do"
         : task.status === "done" && task.completionOutcome !== "cannot_do";
     if (!inView) return false;
-    return filter === "all"
-      || (filter === "today"
-        ? view === "todo" ? isExecutableOpenTask(task) && task.status === "today" : happenedToday(task.closedAt, timeZone)
-        : task.category === filter);
+    return matchesTaskFilter(task, filter, view, timeZone);
   });
 }
 
+function TrialLessonTime({ schedule, deadlineTimeZone, deadlineTimeZoneLabel, deadlineTimeFormat }: Pick<ToDoListProps, "deadlineTimeZone" | "deadlineTimeZoneLabel" | "deadlineTimeFormat"> & { schedule?: TaskTrialSchedule | null }) {
+  if (!schedule) return null;
+  const startsAt = formatTaskDeadline(schedule.startsAt, deadlineTimeZone, deadlineTimeFormat);
+  if (!startsAt) return null;
+  return <small className="task-title-details">试听上课：<time dateTime={schedule.startsAt}>{startsAt}</time> · {deadlineTimeZoneLabel}</small>;
+}
+
 type Editor = Readonly<{ taskId: string; mode: "note" | "cannot"; value: string }>;
+
+function UnclosedLessonDetails({ lessons }: { lessons: string }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const listId = React.useId();
+  return <div className="task-lesson-details">
+    <button className="task-lesson-toggle" type="button" aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded((value) => !value)}>
+      <ChevronRight size={14} aria-hidden="true" />
+      课节明细（日期 · 编号）
+    </button>
+    <ul id={listId} hidden={!expanded}>{lessons.split("\n").map((lesson) => <li key={lesson}>{lesson}</li>)}</ul>
+  </div>;
+}
 
 function TaskRows({
   tasks,
@@ -96,7 +136,8 @@ function TaskRows({
   deadlineTimeZoneLabel,
   deadlineTimeFormat = "24h",
   taskTitle,
-}: Pick<ToDoListProps, "studentName" | "onComplete" | "onCannotDo" | "onReopen" | "onUpdateNote" | "onRepairDeadline" | "canRepairDeadline" | "onParentReplied" | "onTeacherReplied" | "onOpen" | "canOpen" | "canReopen" | "deadlineTimeZone" | "deadlineTimeZoneLabel" | "deadlineTimeFormat" | "taskTitle"> & { tasks: OpsTask[]; view: TaskListView }) {
+  taskSchedule = () => null,
+}: Pick<ToDoListProps, "studentName" | "onComplete" | "onCannotDo" | "onReopen" | "onUpdateNote" | "onRepairDeadline" | "canRepairDeadline" | "onParentReplied" | "onTeacherReplied" | "onOpen" | "canOpen" | "canReopen" | "deadlineTimeZone" | "deadlineTimeZoneLabel" | "deadlineTimeFormat" | "taskTitle" | "taskSchedule"> & { tasks: OpsTask[]; view: TaskListView }) {
   const [editor, setEditor] = React.useState<Editor | null>(null);
 
   const submitEditor = (event: React.FormEvent<HTMLFormElement>) => {
@@ -114,6 +155,7 @@ function TaskRows({
       {tasks.map((task) => {
         const editing = editor?.taskId === task.id ? editor : null;
         const executable = isExecutableOpenTask(task);
+        const sourceManaged = task.ruleKey === "jiaowubao.unclosed";
         const displayTitle = taskTitle?.(task) ?? task.title;
         const title = taskTitlePresentation(displayTitle, task.ruleKey);
         const supportingCopy = title.details.length === 0 || task.completionNote
@@ -126,16 +168,18 @@ function TaskRows({
           <strong>{title.primary}</strong>
           {title.details.length > 0 ? <small className="task-title-details">{title.details.join(" · ")}</small> : null}
           {supportingCopy ? <span>{supportingCopy}</span> : null}
+          {sourceManaged && task.trigger ? <UnclosedLessonDetails lessons={task.trigger} /> : null}
+          <TrialLessonTime schedule={taskSchedule(task)} deadlineTimeZone={deadlineTimeZone} deadlineTimeZoneLabel={deadlineTimeZoneLabel} deadlineTimeFormat={deadlineTimeFormat} />
           {noteDate ? <time className="task-note-date" dateTime={task.completionNoteUpdatedAt}
             title={`备注于 ${noteDate} · ${deadlineTimeZoneLabel}`}
           >备注于 {noteDate}</time> : null}
         </>;
         return <div className={`task-row to-do-row ${task.status} ${task.completionOutcome ?? ""}`} role="listitem" key={task.id}>
           <span className={`task-dot ${task.tone}`} aria-hidden="true" />
-          {canOpen?.(task) === false
-            ? <span className="task-copy task-copy-static">
+          {sourceManaged || canOpen?.(task) === false
+            ? <div className="task-copy task-copy-static">
                 {copy}
-              </span>
+              </div>
             : <button className="task-copy" type="button" onClick={() => onOpen(task)}>
                 {copy}
               </button>}
@@ -157,14 +201,14 @@ function TaskRows({
                 onClick={() => onTeacherReplied(task)}
               >老师已回</button> : null}
             <div className="task-action-icons">
-            <button
+            {!sourceManaged && <button
               className="task-note-button"
               type="button"
               title="编辑任务备注"
               aria-label={`编辑备注：${title.primary}`}
               onClick={() => setEditor({ taskId: task.id, mode: "note", value: task.completionNote ?? "" })}
-            ><Pencil size={14} /></button>
-            {view === "todo" && executable ? <>
+            ><Pencil size={14} /></button>}
+            {view === "todo" && executable && !sourceManaged ? <>
               <button
                 className="cannot-do-button"
                 type="button"
@@ -179,11 +223,11 @@ function TaskRows({
                 aria-label={`完成：${title.primary}`}
                 onClick={() => onComplete(task.id)}
               ><span aria-hidden="true">✓</span></button> : null}
-            </> : view === "todo" ? onRepairDeadline && canRepairDeadline?.(task) !== false ? <button
+            </> : view === "todo" ? !sourceManaged && !hasAutomaticTaskDeadline(task) && onRepairDeadline && canRepairDeadline?.(task) !== false ? <button
               className="deadline-edit-button"
               type="button"
               onClick={() => onRepairDeadline(task)}
-            >补时间</button> : null : canReopen?.(task) !== false ? <button
+            >补截止时间</button> : null : !sourceManaged && canReopen?.(task) !== false ? <button
               className="reopen-task-button"
               type="button"
               title="恢复到 To Do"
@@ -201,8 +245,8 @@ function TaskRows({
               >{deadline}</time>;
               if (view === "todo" && !executable) return <span
                 className="due-label pending"
-                title="需要管理员补充准确截止时间后才可执行"
-              >待补时间</span>;
+                title={hasAutomaticTaskDeadline(task) ? undefined : "需要管理员补充准确截止时间后才可执行"}
+              >{hasAutomaticTaskDeadline(task) ? "待自动生成" : "待补截止时间"}</span>;
               return null;
             })()}
           </div>
@@ -229,7 +273,7 @@ function TaskSection({
   title,
   className,
   ...props
-}: Pick<ToDoListProps, "studentName" | "onComplete" | "onCannotDo" | "onReopen" | "onUpdateNote" | "onRepairDeadline" | "canRepairDeadline" | "onParentReplied" | "onTeacherReplied" | "onOpen" | "canOpen" | "canReopen" | "deadlineTimeZone" | "deadlineTimeZoneLabel" | "deadlineTimeFormat" | "taskTitle"> & {
+}: Pick<ToDoListProps, "studentName" | "onComplete" | "onCannotDo" | "onReopen" | "onUpdateNote" | "onRepairDeadline" | "canRepairDeadline" | "onParentReplied" | "onTeacherReplied" | "onOpen" | "canOpen" | "canReopen" | "deadlineTimeZone" | "deadlineTimeZoneLabel" | "deadlineTimeFormat" | "taskTitle" | "taskSchedule"> & {
   title: string;
   className: string;
   tasks: OpsTask[];
@@ -249,7 +293,9 @@ function TaskSection({
 
 function TaskOwnerSection({ group, ...props }: Omit<Parameters<typeof TaskRows>[0], "tasks"> & { group: TaskOwnerGroup }) {
   const headingId = React.useId();
-  const pendingDeadline = sortTasksByDueAt(group.tasks.filter((task) => props.view === "todo" && !isExecutableOpenTask(task)));
+  const pending = sortTasksByDueAt(group.tasks.filter((task) => props.view === "todo" && !isExecutableOpenTask(task)));
+  const automaticDeadline = pending.filter(hasAutomaticTaskDeadline);
+  const pendingDeadline = pending.filter((task) => !hasAutomaticTaskDeadline(task));
   const actionable = props.view === "todo" ? group.tasks.filter(isExecutableOpenTask) : group.tasks;
   const today = sortTasksByDueAt(actionable.filter((task) => props.view !== "todo" || task.status === "today"));
   const overdue = sortTasksByDueAt(actionable.filter((task) => props.view === "todo" && task.status === "overdue"));
@@ -265,6 +311,7 @@ function TaskOwnerSection({ group, ...props }: Omit<Parameters<typeof TaskRows>[
       {today.length > 0 && <TaskSection title="今日到期" className="today" tasks={today} {...props} />}
       {overdue.length > 0 && <TaskSection title="已逾期" className="overdue" tasks={overdue} {...props} />}
       {remaining.length > 0 && <TaskSection title="其余任务" className="remaining" tasks={remaining} {...props} />}
+      {automaticDeadline.length > 0 && <TaskSection title="等待自动生成" className="pending-deadline" tasks={automaticDeadline} {...props} />}
       {pendingDeadline.length > 0 && <TaskSection title="待补截止时间" className="pending-deadline" tasks={pendingDeadline} {...props} />}
     </> : <TaskSection title={props.view === "done" ? "已完成" : "无法完成"} className={props.view} tasks={today} {...props} />}
   </section>;
@@ -290,6 +337,7 @@ export function ToDoList({
   deadlineTimeZoneLabel,
   deadlineTimeFormat = "24h",
   taskTitle,
+  taskSchedule,
 }: ToDoListProps) {
   const [view, setView] = React.useState<TaskListView>("todo");
   const [ownerFilter, setOwnerFilter] = React.useState("");
@@ -303,7 +351,7 @@ export function ToDoList({
   const visibleOwnerGroups = ownerGroups
     .map((group) => ({ ...group, tasks: group.tasks.filter((task) => filteredTasks.has(task)) }))
     .filter((group) => group.tasks.length > 0);
-  const rowProps = { studentName, onComplete, onCannotDo, onReopen, onUpdateNote, onRepairDeadline, canRepairDeadline, onParentReplied, onTeacherReplied, onOpen, canOpen, canReopen, deadlineTimeZone, deadlineTimeZoneLabel, deadlineTimeFormat, taskTitle, view };
+  const rowProps = { studentName, onComplete, onCannotDo, onReopen, onUpdateNote, onRepairDeadline, canRepairDeadline, onParentReplied, onTeacherReplied, onOpen, canOpen, canReopen, deadlineTimeZone, deadlineTimeZoneLabel, deadlineTimeFormat, taskTitle, taskSchedule, view };
 
   return (
     <section className="panel task-panel to-do-list" aria-labelledby="to-do-list-title">

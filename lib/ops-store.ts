@@ -1,5 +1,7 @@
 import "server-only";
 
+import type { TrialScreenshotConfirmationInput, TrialScreenshotConfirmationResult } from "./trial-screenshot-confirm-service";
+
 import {
   resolveOpsRpcTiming,
   type OpsRpcBudgetOptions,
@@ -982,7 +984,7 @@ export const JIAOWUBAO_COMPLETED_LESSON_MEMBER_ITEMS_RPC = "get_jiaowubao_comple
 export const JIAOWUBAO_COMPLETED_LESSON_MEMBER_PREPARE_RPC = "prepare_jiaowubao_completed_lesson_member_publication";
 export const JIAOWUBAO_COMPLETED_LESSON_MEMBER_PUBLISH_RPC = "complete_jiaowubao_completed_lesson_member_publication";
 export const JIAOWUBAO_COMPLETED_LESSON_MEMBER_ABORT_RPC = "abort_jiaowubao_completed_lesson_member_collection";
-export const JIAOWUBAO_TRIAL_SYNC_ATOMIC_RPC = "sync_jiaowubao_trial_matches_atomic_v2";
+export const JIAOWUBAO_TRIAL_SYNC_ATOMIC_RPC = "sync_jiaowubao_trial_matches_atomic_v3";
 export const JIAOWUBAO_TRIAL_SYNC_COMMAND_RESULT_RPC = "get_jiaowubao_trial_sync_command_result";
 export const WECOM_ARCHIVE_INGEST_RPC = "ingest_wecom_archive_batch";
 export const WECOM_ARCHIVE_INBOX_RPC = "read_wecom_archive_inbox";
@@ -1357,7 +1359,18 @@ function configuration() {
   return { url: url.replace(/\/$/, ""), publishableKey, secret };
 }
 
-async function parseRpcPayload(response: Response, controller: AbortController) {
+const UNCLOSED_SNAPSHOT_VOID_RPCS = new Set([
+  "begin_jiaowubao_unclosed_snapshot",
+  "stage_jiaowubao_unclosed_snapshot",
+  "abort_jiaowubao_unclosed_snapshot",
+]);
+
+function isUnclosedSnapshotNoContent(response: Response, name: string) {
+  return response.status === 204 && response.body === null && UNCLOSED_SNAPSHOT_VOID_RPCS.has(name);
+}
+
+async function parseRpcPayload(response: Response, controller: AbortController, name: string) {
+  if (isUnclosedSnapshotNoContent(response, name)) return undefined;
   try {
     return await response.json() as unknown;
   } catch (error) {
@@ -1388,7 +1401,7 @@ async function requestRpc(
   received(response);
   return Object.freeze({
     response,
-    payload: await parseRpcPayload(response, controller),
+    payload: await parseRpcPayload(response, controller, name),
   });
 }
 
@@ -1981,6 +1994,21 @@ export function readWecomArchiveInbox(limit = 100) {
   return rpc<WecomArchiveInboxRow[]>(WECOM_ARCHIVE_INBOX_RPC, {
     p_secret: secret,
     p_limit: limit,
+  });
+}
+
+export function readWecomHandoverTaskInput() {
+  return rpc<import("./wecom-handover-tasks").HandoverTaskInput>("read_wecom_handover_task_input", { p_secret: configuration().secret });
+}
+
+export function saveWecomHandoverTasks(input: {
+  sourceMessageId: string; sourceRevision: string; snapshotRevision: string; inputRevision: string;
+  expectedVersion: number; tasks: readonly import("./ops-tasks").OpsTask[]; actor: string; fullAdmin: boolean;
+}) {
+  return rpc<number>("save_wecom_handover_tasks", {
+    p_secret: configuration().secret, p_source_message_id: input.sourceMessageId, p_source_revision: input.sourceRevision,
+    p_snapshot_revision: input.snapshotRevision, p_input_revision: input.inputRevision, p_expected_version: input.expectedVersion,
+    p_tasks: input.tasks, p_actor: input.actor, p_full_admin: input.fullAdmin,
   });
 }
 
@@ -4165,6 +4193,41 @@ export async function createAccountSession(input: {
   return rows[0] ?? null;
 }
 
+export async function createAccountImpersonationSession(input: {
+  actorAccountId: string;
+  actorSessionId: string;
+  targetAccountId: string;
+  sessionId: string;
+  tokenHash: string;
+  expectedCredentialVersion: number;
+  expectedAccessVersion: number;
+  userAgent?: string | null;
+}) {
+  const { secret } = configuration();
+  const payload = {
+    p_secret: secret,
+    p_actor_account_id: input.actorAccountId,
+    p_actor_session_id: input.actorSessionId,
+    p_target_account_id: input.targetAccountId,
+    p_session_id: input.sessionId,
+    p_token_hash: input.tokenHash,
+    p_expected_credential_version: input.expectedCredentialVersion,
+    p_expected_access_version: input.expectedAccessVersion,
+    p_user_agent: input.userAgent ?? null,
+  };
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const rows = await rpc<AccountSessionCreateResult[]>("create_account_impersonation_session", payload);
+      return rows[0] ?? null;
+    } catch (error) {
+      // These PostgreSQL failures roll back the entire attempt, so the same
+      // token/session can be retried without creating a second ledger entry.
+      if (!(error instanceof OpsStoreError) || !["55P03", "40P01"].includes(error.code ?? "") || attempt >= 3) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+    }
+  }
+}
+
 export async function getAccountSession(tokenHash: string, options: OpsRpcOptions = {}) {
   const { secret } = configuration();
   const rows = await rpc<AccountSessionResolution[]>(ACCOUNT_SESSION_READ_RPC, {
@@ -4599,4 +4662,92 @@ export function readWecomMirrorReview(input: { kind: string; query: string; page
   return rpc<import("./wecom-mirror-review").MirrorReview>("read_wecom_mirror_review_v2", {
     p_secret: secret, p_kind: input.kind, p_query: input.query, p_page: input.page, p_batch_id: input.batch,
   });
+}
+
+export function readWecomLpDrafts(input: import("./wecom-lp-draft-query").WecomLpDraftQuery & { actor: string; fullAdmin: boolean }) {
+  return rpc<import("./wecom-lp-intake").WecomLpDraftPage>("read_wecom_lp_drafts_in_range", {
+    p_secret: configuration().secret, p_actor: input.actor, p_full_admin: input.fullAdmin, p_cursor: input.cursor, p_limit: 30,
+    p_from: input.from, p_before: input.before,
+  });
+}
+export function readWecomLpDraft(input: { sourceMessageId: string; actor: string; fullAdmin: boolean }) {
+  return rpc<import("./wecom-lp-intake").WecomLpDraftRawSource | null>("read_wecom_lp_draft", {
+    p_secret: configuration().secret, p_source_message_id: input.sourceMessageId, p_actor: input.actor, p_full_admin: input.fullAdmin,
+  });
+}
+export function confirmWecomLpDraftAtomic(input: import("./wecom-lp-intake").WecomLpConfirmation & {
+  actor: string; fullAdmin: boolean; authorizedAssignment: Readonly<{ owner: string; planner: string; mayReassign: boolean }>;
+}) {
+  return rpc<LpAtomicCommitResult[]>("confirm_wecom_lp_draft_atomic", {
+    p_secret: configuration().secret, p_case_id: input.caseId, p_source_message_id: input.sourceMessageId,
+    p_source_revision: input.sourceRevision, p_command_uuid: input.commandKey, p_student_id: input.studentId ?? null,
+    p_new_student: input.newStudent ?? null, p_fields: input.fields, p_workflow_type: input.workflowType, p_authorized_assignment: input.authorizedAssignment,
+    p_expected_versions: input.expectedVersions, p_actor: input.actor, p_full_admin: input.fullAdmin,
+  });
+}
+
+export function confirmTrialScreenshotAtomic(input: TrialScreenshotConfirmationInput) {
+  return rpc<TrialScreenshotConfirmationResult[]>("confirm_trial_screenshot_atomic", {
+    p_secret: configuration().secret, p_command_uuid: input.commandKey, p_command_intent: input.commandIntent,
+    p_expected_versions: input.expectedVersions, p_next_lp_items: input.nextLpItems, p_next_tasks: input.nextTasks,
+    p_actor: input.actor, p_full_admin: input.fullAdmin,
+  });
+}
+
+export function getTrialScreenshotCommandResult(input: Pick<TrialScreenshotConfirmationInput, "commandKey" | "commandIntent" | "actor" | "fullAdmin">) {
+  return rpc<TrialScreenshotConfirmationResult[]>("get_trial_screenshot_command_result", {
+    p_secret: configuration().secret, p_command_uuid: input.commandKey, p_command_intent: input.commandIntent,
+    p_actor: input.actor, p_full_admin: input.fullAdmin,
+  });
+}
+
+export function readWecomHandoverScheduleInput(input: { snapshotRevision: string; sourceMessageIds?: readonly string[] }, options: OpsRpcOptions = {}) {
+  return rpc<import("./wecom-handover-schedule-types").WecomHandoverScheduleInput>("read_wecom_handover_schedule_input", {
+    p_secret: configuration().secret, p_snapshot_revision: input.snapshotRevision, p_source_message_ids: input.sourceMessageIds ?? null,
+  }, options);
+}
+export function saveWecomHandoverScheduleEvidence(input: {
+  snapshotRevision: string; inputRevision: string; evidence: readonly import("./wecom-handover-schedule-types").WecomHandoverScheduleEvidence[];
+}, options: OpsRpcOptions = {}) {
+  return rpc<import("./wecom-handover-schedule-reconciliation").WecomHandoverScheduleReceipt>("save_wecom_handover_schedule_evidence", {
+    p_secret: configuration().secret, p_snapshot_revision: input.snapshotRevision, p_input_revision: input.inputRevision,
+    p_evidence: input.evidence, p_actor: "Ops Admin",
+  }, options);
+}
+export function readWecomHandoverScheduleEvidence(input: { sourceMessageIds: readonly string[]; actor: string; fullAdmin: boolean }) {
+  return rpc<readonly import("./wecom-handover-schedule-types").WecomHandoverScheduleEvidence[]>("read_wecom_handover_schedule_evidence", {
+    p_secret: configuration().secret, p_source_message_ids: input.sourceMessageIds, p_actor: input.actor, p_full_admin: input.fullAdmin,
+  });
+}
+
+export function tencentLpSourceSyncAction(input: {
+  token: string;
+  action: "claim" | "release" | "read" | "observe" | "import" | "stage" | "attempt" | "complete" | "cancel";
+  args?: Readonly<Record<string, unknown>>;
+}) {
+  return rpc<Record<string, unknown>>("tencent_lp_source_sync_action", {
+    p_secret: configuration().secret, p_token: input.token, p_action: input.action, p_args: input.args ?? {},
+  });
+}
+
+export function readJiaowubaoUnclosedSnapshot() {
+  return rpc<import("./jiaowubao-unclosed-lessons").UnclosedSnapshot>("read_jiaowubao_unclosed_snapshot", { p_secret: configuration().secret });
+}
+
+export function beginJiaowubaoUnclosedSnapshot(input: { runId: string; expectedRevision: string | null; checkedAt: string; rowCount: number }) {
+  return rpc<void>("begin_jiaowubao_unclosed_snapshot", {
+    p_secret: configuration().secret, p_run_id: input.runId, p_expected_revision: input.expectedRevision, p_checked_at: input.checkedAt, p_row_count: input.rowCount,
+  });
+}
+
+export function stageJiaowubaoUnclosedSnapshot(input: { runId: string; pageIndex: number; rows: readonly import("./jiaowubao-unclosed-lessons").UnclosedLesson[] }) {
+  return rpc<void>("stage_jiaowubao_unclosed_snapshot", { p_secret: configuration().secret, p_run_id: input.runId, p_page_index: input.pageIndex, p_rows: input.rows });
+}
+
+export function completeJiaowubaoUnclosedSnapshot(runId: string) {
+  return rpc<{ revision: string; rowCount: number }>("complete_jiaowubao_unclosed_snapshot", { p_secret: configuration().secret, p_run_id: runId });
+}
+
+export function abortJiaowubaoUnclosedSnapshot(runId: string) {
+  return rpc<void>("abort_jiaowubao_unclosed_snapshot", { p_secret: configuration().secret, p_run_id: runId });
 }

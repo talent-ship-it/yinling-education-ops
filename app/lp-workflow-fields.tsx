@@ -27,6 +27,7 @@ import {
   validateCompleteLpWorkflowFields,
 } from "../lib/lp-workflows";
 import { TRIAL_DURATIONS, TRIAL_PLANNERS } from "../lib/trial-operations";
+import { TrialScreenshotImport, type TrialScreenshotTarget } from "./trial-screenshot-import";
 
 export const LP_WORKFLOW_FORM_NAMES = Object.freeze({
   workflowType: "workflowType",
@@ -164,19 +165,19 @@ function instantValue(formData: FormData, fieldName: LpWorkflowFormName) {
   return value.toISOString();
 }
 
-function parseCommonFields(formData: FormData): LpCommonFields {
+function parseCommonFields(formData: FormData, workflowType: LpWorkflowType): LpCommonFields {
   const isUniversityStudent = checked(formData, LP_WORKFLOW_FORM_NAMES.isUniversityStudent);
   const specialNotes = stringValue(formData, LP_WORKFLOW_FORM_NAMES.specialNotes);
 
   return {
     responsibleOperations: requiredString(formData, LP_WORKFLOW_FORM_NAMES.responsibleOperations),
-    specifiedContentStatus: enumValue(
+    specifiedContentStatus: workflowType === "老师 LP 修改" ? "无需指定" : enumValue(
       formData,
       LP_WORKFLOW_FORM_NAMES.specifiedContentStatus,
       SPECIFIED_CONTENT_STATUSES,
     ),
     ...(specialNotes ? { specialNotes } : {}),
-    preparationFollowUp: enumValue(
+    preparationFollowUp: workflowType === "老师 LP 修改" ? "否" : enumValue(
       formData,
       LP_WORKFLOW_FORM_NAMES.preparationFollowUp,
       PREPARATION_FOLLOW_UP_OPTIONS,
@@ -264,63 +265,43 @@ function optionalString(formData: FormData, fieldName: LpWorkflowFormName) {
   return value || undefined;
 }
 
+function optionalHandoverFields(formData: FormData, names: readonly LpWorkflowFormName[]) {
+  return Object.fromEntries(names.flatMap((name) => {
+    const value = optionalString(formData, name);
+    return value ? [[name, value]] : [];
+  }));
+}
+
 function parseTeacherLpFields(formData: FormData, common: LpCommonFields): TeacherLpFields {
-  const documentUrl = optionalString(formData, LP_WORKFLOW_FORM_NAMES.documentUrl);
-  const comments = optionalString(formData, LP_WORKFLOW_FORM_NAMES.comments);
   return {
     ...common,
+    requestSentAt: instantValue(formData, LP_WORKFLOW_FORM_NAMES.requestSentAt),
     teacher: requiredString(formData, LP_WORKFLOW_FORM_NAMES.teacher),
     subject: requiredString(formData, LP_WORKFLOW_FORM_NAMES.subject),
-    ...(documentUrl ? { documentUrl } : {}),
-    additionalNotes: requiredString(formData, LP_WORKFLOW_FORM_NAMES.additionalNotes),
-    basicInfo: requiredString(formData, LP_WORKFLOW_FORM_NAMES.basicInfo),
-    studentFoundation: requiredString(formData, LP_WORKFLOW_FORM_NAMES.studentFoundation),
-    learningGoal: requiredString(formData, LP_WORKFLOW_FORM_NAMES.learningGoal),
-    recommendedResources: requiredString(formData, LP_WORKFLOW_FORM_NAMES.recommendedResources),
-    teachingLanguage: requiredString(formData, LP_WORKFLOW_FORM_NAMES.teachingLanguage),
-    firstLessonContent: requiredString(formData, LP_WORKFLOW_FORM_NAMES.firstLessonContent),
-    lessonSchedule: requiredString(formData, LP_WORKFLOW_FORM_NAMES.lessonSchedule),
-    ...(comments ? { comments } : {}),
+    writingRequired: yesNoValue(formData, LP_WORKFLOW_FORM_NAMES.writingRequired),
+    paperRequired: yesNoValue(formData, LP_WORKFLOW_FORM_NAMES.paperRequired),
+    ...optionalHandoverFields(formData, ["documentUrl", "writingNote", "paperNote", "additionalNotes", "basicInfo", "studentFoundation", "learningGoal", "recommendedResources", "teachingLanguage", "firstLessonContent", "lessonSchedule", "comments"]),
   };
 }
 
-function parseTeacherLpModificationFields(
-  formData: FormData,
-  common: LpCommonFields,
-): TeacherLpModificationFields {
-  const documentUrl = optionalString(formData, LP_WORKFLOW_FORM_NAMES.documentUrl);
+function parseTeacherLpModificationFields(formData: FormData, common: LpCommonFields): TeacherLpModificationFields {
   return {
     ...common,
-    teacher: requiredString(formData, LP_WORKFLOW_FORM_NAMES.teacher),
+    requestSentAt: instantValue(formData, LP_WORKFLOW_FORM_NAMES.requestSentAt),
     subject: requiredString(formData, LP_WORKFLOW_FORM_NAMES.subject),
-    ...(documentUrl ? { documentUrl } : {}),
-    modificationRequirements: requiredString(
-      formData,
-      LP_WORKFLOW_FORM_NAMES.modificationRequirements,
-    ),
+    modificationRequirements: requiredString(formData, LP_WORKFLOW_FORM_NAMES.modificationRequirements),
+    ...optionalHandoverFields(formData, ["teacher", "documentUrl"]),
   };
 }
 
-function parseTeacherChangeTrialFields(
-  formData: FormData,
-  common: LpCommonFields,
-): TeacherChangeTrialFields {
+function parseTeacherChangeTrialFields(formData: FormData, common: LpCommonFields): TeacherChangeTrialFields {
   return {
     ...common,
-    originalTeacher: requiredString(formData, LP_WORKFLOW_FORM_NAMES.originalTeacher),
+    requestSentAt: instantValue(formData, LP_WORKFLOW_FORM_NAMES.requestSentAt),
     newTeacher: requiredString(formData, LP_WORKFLOW_FORM_NAMES.newTeacher),
     subject: requiredString(formData, LP_WORKFLOW_FORM_NAMES.subject),
     changeReason: requiredString(formData, LP_WORKFLOW_FORM_NAMES.changeReason),
-    trialInformation: requiredString(formData, LP_WORKFLOW_FORM_NAMES.trialInformation),
-    handoverFromTeacher: requiredString(formData, LP_WORKFLOW_FORM_NAMES.handoverFromTeacher),
-    materialsAndContentTaught: requiredString(formData, LP_WORKFLOW_FORM_NAMES.materialsAndContentTaught),
-    recommendedNextContent: requiredString(formData, LP_WORKFLOW_FORM_NAMES.recommendedNextContent),
-    studentStrengthsAndLearningProfile: requiredString(
-      formData,
-      LP_WORKFLOW_FORM_NAMES.studentStrengthsAndLearningProfile,
-    ),
-    lastHomework: requiredString(formData, LP_WORKFLOW_FORM_NAMES.lastHomework),
-    lastLessonRecordingUrl: requiredString(formData, LP_WORKFLOW_FORM_NAMES.lastLessonRecordingUrl),
+    ...optionalHandoverFields(formData, ["originalTeacher", "trialInformation", "handoverFromTeacher", "materialsAndContentTaught", "recommendedNextContent", "studentStrengthsAndLearningProfile", "lastHomework", "lastLessonRecordingUrl"]),
   };
 }
 
@@ -390,7 +371,7 @@ function validateParsedFields<Type extends LpWorkflowType>(
 /** Parses only fields confirmed for the selected workflow type; stale hidden controls are ignored. */
 export function parseLpWorkflowFormData(formData: FormData): ParsedLpWorkflowForm {
   const workflowType = enumValue(formData, LP_WORKFLOW_FORM_NAMES.workflowType, LP_WORKFLOW_TYPES);
-  const common = parseCommonFields(formData);
+  const common = parseCommonFields(formData, workflowType);
 
   if (workflowType === "试听 LP") {
     const fields = parseTrialFields(formData, common);
@@ -451,6 +432,8 @@ const trialOperationsOptions = TRIAL_OPERATIONS.map((value) => Object.freeze({ v
 const trialLocationOptions = TRIAL_LOCATION_OPTIONS.map((value) => Object.freeze({ value }));
 
 export type LpWorkflowFieldsProps = Readonly<{
+  screenshotTarget?: TrialScreenshotTarget;
+  requireExplicitSelection?: boolean;
   initialType?: LpWorkflowType;
   initialValues?: Partial<TrialLpFields> & Partial<
     DirectEnrollmentLpFields &
@@ -474,19 +457,35 @@ function SelectOrInput({
   defaultValue,
   options,
   required = true,
+  requireExplicitSelection = false,
   type = "text",
 }: Readonly<{
   name: LpWorkflowFormName;
   defaultValue?: string;
   options?: readonly LpFormOption[];
   required?: boolean;
+  requireExplicitSelection?: boolean;
   type?: "text" | "url" | "date";
 }>) {
   if (!options?.length) {
     return <input name={name} type={type} defaultValue={defaultValue} required={required} />;
   }
-  return <select name={name} defaultValue={defaultValue || options[0]?.value} required={required}>
+  const allowEmpty = !required || requireExplicitSelection;
+  return <select name={name} defaultValue={defaultValue || (allowEmpty ? "" : options[0]?.value)} required={required}>
+    {allowEmpty && <option value="">{required ? "请选择" : "未指定"}</option>}
     {options.map((option) => <option value={option.value} key={option.value}>{option.label ?? option.value}</option>)}
+  </select>;
+}
+
+function BooleanChoice({ name, value, onChange, allowEmpty }: Readonly<{
+  name: LpWorkflowFormName;
+  value: boolean | null;
+  onChange: (value: boolean | null) => void;
+  allowEmpty: boolean;
+}>) {
+  return <select name={name} value={value === null ? "" : value ? "是" : "否"} onChange={(event) => onChange(event.target.value === "" ? null : event.target.value === "是")} required>
+    {allowEmpty && <option value="">请选择</option>}
+    <option value="否">否</option><option value="是">是</option>
   </select>;
 }
 
@@ -495,15 +494,19 @@ function DatalistInput({
   defaultValue,
   options,
   required = true,
+  value,
+  onChange,
 }: Readonly<{
   name: LpWorkflowFormName;
   defaultValue?: string;
   options?: readonly LpFormOption[];
   required?: boolean;
+  value?: string;
+  onChange?: (value: string) => void;
 }>) {
   const listId = `lp-options-${name}`;
   return <>
-    <input name={name} list={options?.length ? listId : undefined} defaultValue={defaultValue} required={required} />
+    <input name={name} list={options?.length ? listId : undefined} defaultValue={value === undefined ? defaultValue : undefined} value={value} onChange={onChange ? (event) => onChange(event.target.value) : undefined} required={required} />
     {options?.length ? <datalist id={listId}>{options.map((option) => <option value={option.value} key={option.value}>{option.label ?? option.value}</option>)}</datalist> : null}
   </>;
 }
@@ -525,29 +528,36 @@ function TeacherField({
   name,
   defaultValue,
   teacherOptions,
+  required = true,
+  requireExplicitSelection,
 }: Readonly<{
   label: string;
   name: LpWorkflowFormName;
   defaultValue?: string;
   teacherOptions?: readonly LpFormOption[];
+  required?: boolean;
+  requireExplicitSelection?: boolean;
 }>) {
   return <label>{label}
-    <SelectOrInput name={name} defaultValue={defaultValue} options={teacherOptions} />
+    <SelectOrInput name={name} defaultValue={defaultValue} options={teacherOptions} required={required} requireExplicitSelection={requireExplicitSelection} />
   </label>;
 }
 
 function SubjectField({
   defaultValue,
   subjectOptions,
+  requireExplicitSelection,
 }: Readonly<{
   defaultValue?: string;
   subjectOptions?: readonly LpFormOption[];
+  requireExplicitSelection?: boolean;
 }>) {
   return <label>科目
     <SelectOrInput
       name={LP_WORKFLOW_FORM_NAMES.subject}
       defaultValue={defaultValue}
       options={subjectOptions}
+      requireExplicitSelection={requireExplicitSelection}
     />
   </label>;
 }
@@ -556,6 +566,7 @@ function SubjectField({
 export function LpWorkflowFields({
   initialType = "试听 LP",
   initialValues = {},
+  requireExplicitSelection = false,
   responsibleOperationsOptions,
   teacherOptions,
   subjectOptions,
@@ -563,11 +574,16 @@ export function LpWorkflowFields({
   plannerOptions,
   coursePackageOptions,
   onTypeChange,
+  screenshotTarget,
 }: LpWorkflowFieldsProps) {
   const [workflowType, setWorkflowType] = useState<LpWorkflowType>(initialType);
   const [isUniversityStudent, setIsUniversityStudent] = useState(Boolean(initialValues.isUniversityStudent));
-  const [timeMentioned, setTimeMentioned] = useState(Boolean(initialValues.timeMentioned));
-  const [studentNameKnown, setStudentNameKnown] = useState(Boolean(initialValues.studentNameKnown));
+  const [timeMentioned, setTimeMentioned] = useState<boolean | null>(requireExplicitSelection && initialValues.timeMentioned === undefined ? null : Boolean(initialValues.timeMentioned));
+  const [studentNameKnown, setStudentNameKnown] = useState<boolean | null>(requireExplicitSelection && initialValues.studentNameKnown === undefined ? null : Boolean(initialValues.studentNameKnown));
+  const [assignedTeacher, setAssignedTeacher] = useState(initialValues.assignedTeacher ?? "");
+  const [subject, setSubject] = useState(initialValues.subject ?? "");
+  const [studentName, setStudentName] = useState(initialValues.studentName ?? "");
+  const [trialDuration, setTrialDuration] = useState(String(initialValues.trialDurationMinutes ?? (requireExplicitSelection ? "" : 60)));
   const showsTrialFields = workflowType === "试听 LP" || workflowType === "学生直报（无试听）";
   const showsHours = workflowType === "学生直报（无试听）";
   const showsTeacherLp = workflowType === "老师新 LP" || workflowType === "老师 LP 修改";
@@ -584,8 +600,15 @@ export function LpWorkflowFields({
   };
 
   return <>
+    {workflowType === "试听 LP" && screenshotTarget && <TrialScreenshotImport target={screenshotTarget} currentFields={{ assignedTeacher, subject, studentName, trialDurationMinutes: trialDuration }} onApply={(fields) => {
+      if (typeof fields.assignedTeacher === "string") setAssignedTeacher(fields.assignedTeacher);
+      if (typeof fields.subject === "string") setSubject(fields.subject);
+      if (typeof fields.studentName === "string" && fields.studentName) { setStudentName(fields.studentName); setStudentNameKnown(true); }
+      if (fields.trialDurationMinutes === 45 || fields.trialDurationMinutes === 60) setTrialDuration(String(fields.trialDurationMinutes));
+    }} />}
+    {requireExplicitSelection && <input type="hidden" name={LP_WORKFLOW_FORM_NAMES.workflowType} value={workflowType} />}
     <label>LP 类型
-      <select name={LP_WORKFLOW_FORM_NAMES.workflowType} value={workflowType} onChange={changeWorkflowType}>
+      <select name={LP_WORKFLOW_FORM_NAMES.workflowType} value={workflowType} onChange={changeWorkflowType} disabled={requireExplicitSelection}>
         {LP_WORKFLOW_TYPES.map((type) => <option value={type} key={type}>{type}</option>)}
       </select>
     </label>
@@ -600,20 +623,21 @@ export function LpWorkflowFields({
     {showsTrialFields ? <>
       {workflowType === "试听 LP" ? <>
         <label>课程规划老师
-          <select name={LP_WORKFLOW_FORM_NAMES.planner} defaultValue={initialValues.planner ?? TRIAL_PLANNERS[0]} required>
+          <select name={LP_WORKFLOW_FORM_NAMES.planner} defaultValue={initialValues.planner ?? (requireExplicitSelection ? "" : TRIAL_PLANNERS[0])} required>
+            {requireExplicitSelection && <option value="">请选择课程规划老师</option>}
             {TRIAL_PLANNERS.map((option) => <option value={option} key={option}>{option === "Tara" ? "Tara（试听学员 A）" : option === "Eileen" ? "Eileen（试听学员 B）" : "Abby（试听学员 C）"}</option>)}
           </select>
         </label>
         <label>试听 LP 交接时间
-          <input name={LP_WORKFLOW_FORM_NAMES.requestSentAt} type="datetime-local" defaultValue={localDateTimeDefault(initialValues.requestSentAt)} required />
+          <input name={LP_WORKFLOW_FORM_NAMES.requestSentAt} type="datetime-local" defaultValue={requireExplicitSelection && !initialValues.requestSentAt ? "" : localDateTimeDefault(initialValues.requestSentAt)} required />
         </label>
         <label>安排老师（可自定义）
-          <DatalistInput name={LP_WORKFLOW_FORM_NAMES.assignedTeacher} defaultValue={initialValues.assignedTeacher} options={teacherOptions} />
+          <DatalistInput name={LP_WORKFLOW_FORM_NAMES.assignedTeacher} value={assignedTeacher} onChange={setAssignedTeacher} options={teacherOptions} />
         </label>
         <label>科目（可自定义）
-          <DatalistInput name={LP_WORKFLOW_FORM_NAMES.subject} defaultValue={initialValues.subject} options={subjectOptions} />
+          <DatalistInput name={LP_WORKFLOW_FORM_NAMES.subject} value={subject} onChange={setSubject} options={subjectOptions} />
         </label>
-      </> : <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} />}
+      </> : <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} requireExplicitSelection={requireExplicitSelection} />}
       <label className="span-2">一句话描述
         <textarea
           name={LP_WORKFLOW_FORM_NAMES.oneSentenceDescription}
@@ -630,7 +654,7 @@ export function LpWorkflowFields({
         />
       </label>
       {workflowType === "试听 LP" ? <fieldset className="span-2 lp-inline-options"><legend>对接对象（可多选）</legend>
-        <label className="checkbox-field"><input name={LP_WORKFLOW_FORM_NAMES.contactParents} type="checkbox" defaultChecked={initialValues.contactParents ?? true} /> 家长</label>
+        <label className="checkbox-field"><input name={LP_WORKFLOW_FORM_NAMES.contactParents} type="checkbox" defaultChecked={initialValues.contactParents ?? !requireExplicitSelection} /> 家长</label>
         <label className="checkbox-field"><input name={LP_WORKFLOW_FORM_NAMES.contactStudent} type="checkbox" defaultChecked={initialValues.contactStudent} /> 学生本人</label>
       </fieldset> : <label>对接对象
         <select name={LP_WORKFLOW_FORM_NAMES.contactPerson} defaultValue={initialValues.contactPerson ?? LP_CONTACT_OPTIONS[0]}>
@@ -640,55 +664,55 @@ export function LpWorkflowFields({
       {workflowType === "试听 LP" ? <>
         <label className="span-2">对接备注<textarea name={LP_WORKFLOW_FORM_NAMES.contactNote} defaultValue={initialValues.contactNote} rows={2} /></label>
         <label>是否要写作
-          <select name={LP_WORKFLOW_FORM_NAMES.writingRequired} defaultValue={initialValues.writingRequired ? "是" : "否"}><option value="否">否</option><option value="是">是</option></select>
+          <select name={LP_WORKFLOW_FORM_NAMES.writingRequired} defaultValue={initialValues.writingRequired === undefined && requireExplicitSelection ? "" : initialValues.writingRequired ? "是" : "否"} required>{requireExplicitSelection && <option value="">请选择</option>}<option value="否">否</option><option value="是">是</option></select>
         </label>
         <label>写作备注<input name={LP_WORKFLOW_FORM_NAMES.writingNote} defaultValue={initialValues.writingNote} /></label>
         <label>是否发试卷、收试卷
-          <select name={LP_WORKFLOW_FORM_NAMES.paperRequired} defaultValue={initialValues.paperRequired ? "是" : "否"}><option value="否">否</option><option value="是">是</option></select>
+          <select name={LP_WORKFLOW_FORM_NAMES.paperRequired} defaultValue={initialValues.paperRequired === undefined && requireExplicitSelection ? "" : initialValues.paperRequired ? "是" : "否"} required>{requireExplicitSelection && <option value="">请选择</option>}<option value="否">否</option><option value="是">是</option></select>
         </label>
         <label>试卷备注<input name={LP_WORKFLOW_FORM_NAMES.paperNote} defaultValue={initialValues.paperNote} /></label>
       </> : null}
       <label>是否提到时间
-        <select
-          name={LP_WORKFLOW_FORM_NAMES.timeMentioned}
-          value={timeMentioned ? "是" : "否"}
-          onChange={(event) => setTimeMentioned(event.target.value === "是")}
-        >
-          <option value="否">否</option><option value="是">是</option>
-        </select>
+        <BooleanChoice name={LP_WORKFLOW_FORM_NAMES.timeMentioned} value={timeMentioned} onChange={setTimeMentioned} allowEmpty={requireExplicitSelection} />
       </label>
       {timeMentioned ? <label>偏好时间
         <input name={LP_WORKFLOW_FORM_NAMES.preferredTime} defaultValue={initialValues.preferredTime} required />
       </label> : null}
       {workflowType === "试听 LP" ? <>
         <label>是否知道学生姓名
-          <select name={LP_WORKFLOW_FORM_NAMES.studentNameKnown} value={studentNameKnown ? "是" : "否"} onChange={(event) => setStudentNameKnown(event.target.value === "是")}>
-            <option value="否">否</option><option value="是">是</option>
-          </select>
+          <BooleanChoice name={LP_WORKFLOW_FORM_NAMES.studentNameKnown} value={studentNameKnown} onChange={setStudentNameKnown} allowEmpty={requireExplicitSelection} />
         </label>
-        {studentNameKnown ? <label>学生姓名<input name={LP_WORKFLOW_FORM_NAMES.studentName} defaultValue={initialValues.studentName} required /></label> : null}
+        {studentNameKnown ? <label>学生姓名<input name={LP_WORKFLOW_FORM_NAMES.studentName} value={studentName} onChange={(event) => setStudentName(event.target.value)} required /></label> : null}
         <label>试听时长
-          <select name={LP_WORKFLOW_FORM_NAMES.trialDurationMinutes} defaultValue={initialValues.trialDurationMinutes ?? 60}>
+          <select name={LP_WORKFLOW_FORM_NAMES.trialDurationMinutes} value={trialDuration} onChange={(event) => setTrialDuration(event.target.value)} required>
+            {requireExplicitSelection && <option value="">请选择试听时长</option>}
             <option value="60">1 小时</option><option value="45">45 分钟</option>
           </select>
         </label>
         <label>时长备注<input name={LP_WORKFLOW_FORM_NAMES.trialDurationNote} defaultValue={initialValues.trialDurationNote} /></label>
         <label>试听付费方式
-          <select name={LP_WORKFLOW_FORM_NAMES.trialPaymentMethod} defaultValue={initialValues.trialPaymentMethod ?? TRIAL_PAYMENT_METHODS[0]}>
+          <select name={LP_WORKFLOW_FORM_NAMES.trialPaymentMethod} defaultValue={initialValues.trialPaymentMethod ?? (requireExplicitSelection ? "" : TRIAL_PAYMENT_METHODS[0])} required>
+            {requireExplicitSelection && <option value="">请选择付费方式</option>}
             {TRIAL_PAYMENT_METHODS.map((option) => <option value={option} key={option}>{option}</option>)}
           </select>
         </label>
       </> : null}
     </> : null}
 
+    {showsTeacherLp || showsTeacherChange ? <label>LP 交接时间
+      <input name={LP_WORKFLOW_FORM_NAMES.requestSentAt} type="datetime-local" defaultValue={requireExplicitSelection && !initialValues.requestSentAt ? "" : localDateTimeDefault(initialValues.requestSentAt)} required />
+    </label> : null}
+
     {showsTeacherLp ? <>
       <TeacherField
+        requireExplicitSelection={requireExplicitSelection}
         label="老师"
         name={LP_WORKFLOW_FORM_NAMES.teacher}
+        required={workflowType !== "老师 LP 修改"}
         defaultValue={initialValues.teacher}
         teacherOptions={teacherOptions}
       />
-      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} />
+      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} requireExplicitSelection={requireExplicitSelection} />
       <label className="span-2">文档 URL
         <input
           name={LP_WORKFLOW_FORM_NAMES.documentUrl}
@@ -699,33 +723,40 @@ export function LpWorkflowFields({
       {workflowType === "老师 LP 修改" ? <label className="span-2">修改要求
         <textarea name={LP_WORKFLOW_FORM_NAMES.modificationRequirements} defaultValue={initialValues.modificationRequirements} rows={4} required />
       </label> : <>
-        <label className="span-2">补充注意事项<textarea name={LP_WORKFLOW_FORM_NAMES.additionalNotes} defaultValue={initialValues.additionalNotes} rows={3} required /></label>
-        <label className="span-2">基本信息<textarea name={LP_WORKFLOW_FORM_NAMES.basicInfo} defaultValue={initialValues.basicInfo} rows={3} required /></label>
-        <label className="span-2">学生基础<textarea name={LP_WORKFLOW_FORM_NAMES.studentFoundation} defaultValue={initialValues.studentFoundation} rows={3} required /></label>
-        <label className="span-2">学习目的<textarea name={LP_WORKFLOW_FORM_NAMES.learningGoal} defaultValue={initialValues.learningGoal} rows={3} required /></label>
-        <label className="span-2">建议资料库<textarea name={LP_WORKFLOW_FORM_NAMES.recommendedResources} defaultValue={initialValues.recommendedResources} rows={3} required /></label>
-        <label>授课语言<input name={LP_WORKFLOW_FORM_NAMES.teachingLanguage} defaultValue={initialValues.teachingLanguage} required /></label>
-        <label>课时计划<input name={LP_WORKFLOW_FORM_NAMES.lessonSchedule} defaultValue={initialValues.lessonSchedule} required /></label>
-        <label className="span-2">试听课 / 首次课内容<textarea name={LP_WORKFLOW_FORM_NAMES.firstLessonContent} defaultValue={initialValues.firstLessonContent} rows={4} required /></label>
+        <label>是否要写作<select name={LP_WORKFLOW_FORM_NAMES.writingRequired} defaultValue={initialValues.writingRequired === undefined && requireExplicitSelection ? "" : initialValues.writingRequired ? "是" : "否"} required>{requireExplicitSelection && <option value="">请选择</option>}<option value="否">否</option><option value="是">是</option></select></label>
+        <label>写作备注<input name={LP_WORKFLOW_FORM_NAMES.writingNote} defaultValue={initialValues.writingNote} /></label>
+        <label>是否发试卷、收试卷<select name={LP_WORKFLOW_FORM_NAMES.paperRequired} defaultValue={initialValues.paperRequired === undefined && requireExplicitSelection ? "" : initialValues.paperRequired ? "是" : "否"} required>{requireExplicitSelection && <option value="">请选择</option>}<option value="否">否</option><option value="是">是</option></select></label>
+        <label>试卷备注<input name={LP_WORKFLOW_FORM_NAMES.paperNote} defaultValue={initialValues.paperNote} /></label>
+        <label className="span-2">补充注意事项<textarea name={LP_WORKFLOW_FORM_NAMES.additionalNotes} defaultValue={initialValues.additionalNotes} rows={3} /></label>
+        <label className="span-2">基本信息<textarea name={LP_WORKFLOW_FORM_NAMES.basicInfo} defaultValue={initialValues.basicInfo} rows={3} /></label>
+        <label className="span-2">学生基础<textarea name={LP_WORKFLOW_FORM_NAMES.studentFoundation} defaultValue={initialValues.studentFoundation} rows={3} /></label>
+        <label className="span-2">学习目的<textarea name={LP_WORKFLOW_FORM_NAMES.learningGoal} defaultValue={initialValues.learningGoal} rows={3} /></label>
+        <label className="span-2">建议资料库<textarea name={LP_WORKFLOW_FORM_NAMES.recommendedResources} defaultValue={initialValues.recommendedResources} rows={3} /></label>
+        <label>授课语言<input name={LP_WORKFLOW_FORM_NAMES.teachingLanguage} defaultValue={initialValues.teachingLanguage} /></label>
+        <label>课时计划<input name={LP_WORKFLOW_FORM_NAMES.lessonSchedule} defaultValue={initialValues.lessonSchedule} /></label>
+        <label className="span-2">试听课 / 首次课内容<textarea name={LP_WORKFLOW_FORM_NAMES.firstLessonContent} defaultValue={initialValues.firstLessonContent} rows={4} /></label>
         <label className="span-2">备注<textarea name={LP_WORKFLOW_FORM_NAMES.comments} defaultValue={initialValues.comments} rows={2} /></label>
       </>}
     </> : null}
 
     {showsTeacherChange ? <>
       <TeacherField
+        requireExplicitSelection={requireExplicitSelection}
         label="原老师"
         name={LP_WORKFLOW_FORM_NAMES.originalTeacher}
+        required={false}
         defaultValue={initialValues.originalTeacher}
         teacherOptions={teacherOptions}
       />
       <TeacherField
+        requireExplicitSelection={requireExplicitSelection}
         label="新老师"
         name={LP_WORKFLOW_FORM_NAMES.newTeacher}
         defaultValue={initialValues.newTeacher}
         teacherOptions={teacherOptions}
       />
-      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} />
-      <label className="span-2">更换原因
+      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} requireExplicitSelection={requireExplicitSelection} />
+      <label className="span-2">重听原因及注意事项
         <textarea
           name={LP_WORKFLOW_FORM_NAMES.changeReason}
           defaultValue={initialValues.changeReason}
@@ -738,31 +769,32 @@ export function LpWorkflowFields({
           name={LP_WORKFLOW_FORM_NAMES.trialInformation}
           defaultValue={initialValues.trialInformation}
           rows={3}
-          required
         />
       </label>
-      <TeacherField label="交接老师" name={LP_WORKFLOW_FORM_NAMES.handoverFromTeacher} defaultValue={initialValues.handoverFromTeacher} teacherOptions={teacherOptions} />
-      <label className="span-2">已使用资料、已教内容<textarea name={LP_WORKFLOW_FORM_NAMES.materialsAndContentTaught} defaultValue={initialValues.materialsAndContentTaught} rows={4} required /></label>
-      <label className="span-2">建议后续内容与资料<textarea name={LP_WORKFLOW_FORM_NAMES.recommendedNextContent} defaultValue={initialValues.recommendedNextContent} rows={4} required /></label>
-      <label className="span-2">学生强项、进步方向与学习特点<textarea name={LP_WORKFLOW_FORM_NAMES.studentStrengthsAndLearningProfile} defaultValue={initialValues.studentStrengthsAndLearningProfile} rows={4} required /></label>
-      <label className="span-2">上节课作业<textarea name={LP_WORKFLOW_FORM_NAMES.lastHomework} defaultValue={initialValues.lastHomework} rows={3} required /></label>
-      <label className="span-2">上次课录像 URL<input type="url" name={LP_WORKFLOW_FORM_NAMES.lastLessonRecordingUrl} defaultValue={initialValues.lastLessonRecordingUrl} required /></label>
+      <TeacherField requireExplicitSelection={requireExplicitSelection} label="交接老师" name={LP_WORKFLOW_FORM_NAMES.handoverFromTeacher} required={false} defaultValue={initialValues.handoverFromTeacher} teacherOptions={teacherOptions} />
+      <label className="span-2">已使用资料、已教内容<textarea name={LP_WORKFLOW_FORM_NAMES.materialsAndContentTaught} defaultValue={initialValues.materialsAndContentTaught} rows={4} /></label>
+      <label className="span-2">建议后续内容与资料<textarea name={LP_WORKFLOW_FORM_NAMES.recommendedNextContent} defaultValue={initialValues.recommendedNextContent} rows={4} /></label>
+      <label className="span-2">学生强项、进步方向与学习特点<textarea name={LP_WORKFLOW_FORM_NAMES.studentStrengthsAndLearningProfile} defaultValue={initialValues.studentStrengthsAndLearningProfile} rows={4} /></label>
+      <label className="span-2">上节课作业<textarea name={LP_WORKFLOW_FORM_NAMES.lastHomework} defaultValue={initialValues.lastHomework} rows={3} /></label>
+      <label className="span-2">上次课录像 URL<input type="url" name={LP_WORKFLOW_FORM_NAMES.lastLessonRecordingUrl} defaultValue={initialValues.lastLessonRecordingUrl} /></label>
     </> : null}
 
     {showsSubstitute ? <>
       <TeacherField
+        requireExplicitSelection={requireExplicitSelection}
         label="原老师"
         name={LP_WORKFLOW_FORM_NAMES.originalTeacher}
         defaultValue={initialValues.originalTeacher}
         teacherOptions={teacherOptions}
       />
       <TeacherField
+        requireExplicitSelection={requireExplicitSelection}
         label="代课老师"
         name={LP_WORKFLOW_FORM_NAMES.substituteTeacher}
         defaultValue={initialValues.substituteTeacher}
         teacherOptions={teacherOptions}
       />
-      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} />
+      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} requireExplicitSelection={requireExplicitSelection} />
       <label>开始日期
         <input
           name={LP_WORKFLOW_FORM_NAMES.coverageStartDate}
@@ -805,7 +837,7 @@ export function LpWorkflowFields({
           options={coursePackageOptions}
         />
       </label>
-      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} />
+      <SubjectField defaultValue={initialValues.subject} subjectOptions={subjectOptions} requireExplicitSelection={requireExplicitSelection} />
       <label>购买课时<input name={LP_WORKFLOW_FORM_NAMES.purchasedHours} type="number" min="0" step="any" defaultValue={initialValues.purchasedHours ?? ""} required /></label>
       <label>赠送课时<input name={LP_WORKFLOW_FORM_NAMES.bonusHours} type="number" min="0" step="any" defaultValue={initialValues.bonusHours ?? 0} required /></label>
       <label>排课频率<input name={LP_WORKFLOW_FORM_NAMES.lessonFrequency} defaultValue={initialValues.lessonFrequency} required /></label>
@@ -845,22 +877,28 @@ export function LpWorkflowFields({
       </label>
     </> : null}
 
+    {workflowType !== "老师 LP 修改" ? <>
     <label>{showsTrialFields ? "是否要指定内容" : "指定内容"}
       <select
         name={LP_WORKFLOW_FORM_NAMES.specifiedContentStatus}
-        defaultValue={initialValues.specifiedContentStatus ?? SPECIFIED_CONTENT_STATUSES[2]}
+        defaultValue={initialValues.specifiedContentStatus ?? (requireExplicitSelection ? "" : SPECIFIED_CONTENT_STATUSES[2])}
+        required
       >
+        {requireExplicitSelection && <option value="">请选择</option>}
         {SPECIFIED_CONTENT_STATUSES.filter((option) => option !== "需要跟进").map((option) => <option value={option} key={option}>{option}</option>)}
       </select>
     </label>
     <label>是否跟进老师备课内容
       <select
         name={LP_WORKFLOW_FORM_NAMES.preparationFollowUp}
-        defaultValue={initialValues.preparationFollowUp ?? PREPARATION_FOLLOW_UP_OPTIONS[0]}
+        defaultValue={initialValues.preparationFollowUp ?? (requireExplicitSelection ? "" : PREPARATION_FOLLOW_UP_OPTIONS[0])}
+        required
       >
+        {requireExplicitSelection && <option value="">请选择</option>}
         {PREPARATION_FOLLOW_UP_OPTIONS.map((option) => <option value={option} key={option}>{option}</option>)}
       </select>
     </label>
+    </> : null}
     {workflowType === "试听 LP" ? <label className="span-2">备课跟进备注
       <textarea name={LP_WORKFLOW_FORM_NAMES.preparationNote} defaultValue={initialValues.preparationNote} rows={2} />
     </label> : null}
@@ -897,6 +935,7 @@ export type LpRevisionHistoryProps = Readonly<{
 export type LpWorkflowDetailsProps = Readonly<{
   type: LpWorkflowType;
   fields: LpFieldValues;
+  formatTime?: (value: string) => string;
 }>;
 
 function httpUrl(value: unknown) {
@@ -916,17 +955,23 @@ function displayLpFieldValue(value: LpFieldValues[string]) {
   return value.trim() || null;
 }
 
+function displayLpDetailValue(key: string, value: string, formatTime: LpWorkflowDetailsProps["formatTime"]) {
+  if (key !== "requestSentAt" || Number.isNaN(new Date(value).getTime())) return value;
+  return formatTime?.(value) ?? historyTime(value, "Australia/Melbourne");
+}
+
 /** Read-only, schema-scoped view of the fields saved for one of the seven LP workflows. */
-export function LpWorkflowDetails({ type, fields }: LpWorkflowDetailsProps) {
+export function LpWorkflowDetails({ type, fields, formatTime }: LpWorkflowDetailsProps) {
   const entries = getLpWorkflowSchema(type).fields.flatMap((field) => {
     if (field.visibleWhen && fields[field.visibleWhen.field] !== field.visibleWhen.equals) return [];
     if (field.key === "preferredTime" && type !== "学生报名交接" && fields.timeMentioned !== true) return [];
     const value = displayLpFieldValue(fields[field.key]);
-    return value === null ? [] : [{ field, value }];
+    if (value === null) return [];
+    return [{ field, value: displayLpDetailValue(field.key, value, formatTime) }];
   });
   const visibleEntries = entries.filter(({ field }) => field.key !== LP_WORKFLOW_FORM_NAMES.responsibleOperations);
 
-  return <section aria-label={`${type} 字段`}>
+  return <section className="lp-workflow-details" aria-label={`${type} 字段`}>
     {visibleEntries.length ? <div className="detail-section split">
       {visibleEntries.map(({ field, value }) => {
         const url = field.control === "url" ? httpUrl(value) : null;

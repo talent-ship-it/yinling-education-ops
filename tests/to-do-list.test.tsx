@@ -3,7 +3,7 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { ToDoList, type TaskDeadlineTimeZone, type ToDoFilter } from "../app/to-do-list";
+import { ToDoList, type TaskDeadlineTimeZone, type ToDoFilter, type ToDoListProps } from "../app/to-do-list";
 import { timezoneLabelFor } from "../lib/display-preferences";
 import { OpsTask, TaskCategory, TaskStatus } from "../lib/ops-tasks";
 import { groupTasksByOwner } from "../lib/task-owner-groups";
@@ -36,6 +36,7 @@ function render(
   deadlineTimeZone: TaskDeadlineTimeZone = "Australia/Melbourne",
   deadlineTimeFormat: "24h" | "12h" = "24h",
   repairDeadlines = false,
+  taskSchedule?: ToDoListProps["taskSchedule"],
 ) {
   return renderToStaticMarkup(
     <ToDoList
@@ -44,6 +45,7 @@ function render(
       deadlineTimeZoneLabel={timezoneLabelFor(deadlineTimeZone, "zh-CN")}
       deadlineTimeFormat={deadlineTimeFormat}
       studentName={(studentId) => `学生 ${studentId}`}
+      taskSchedule={taskSchedule}
       filter={filter}
       onFilterChange={() => undefined}
       onComplete={() => undefined}
@@ -109,7 +111,7 @@ test("renders today, overdue, then remaining sections and sorts each section by 
     "今日到期",
     "任务 today-earlier",
     "任务 today-later",
-    "已逾期",
+    ">已逾期</h4>",
     "任务 overdue-earlier",
     "任务 overdue-later",
     "其余任务",
@@ -259,8 +261,29 @@ test("renders only the plain handbook action as the headline and demotes details
 test("does not present a descriptive legacy due string as an exact deadline", () => {
   const html = render([task("unknown", "LP", "today", "发布后立即")]);
   assert.match(html, /待补截止时间/);
-  assert.match(html, />待补时间</);
+  assert.match(html, />待补截止时间</);
   assert.doesNotMatch(html, /发布后立即/);
+});
+
+test("legacy automatically generated trial tasks wait for their source instead of requesting a manual deadline", () => {
+  const pending = [
+    { title: "试听收费确认", trigger: "试听 LP 收费提醒" },
+    { title: "试听当天课后跟进", trigger: "试听 LP 课后跟进" },
+  ].map((source, index) => ({
+    ...task(`automatic-legacy-${index}`, "试听", "waiting", "规则文案"),
+    ...source,
+    legacyEvidence: {
+      state: "frozen" as const,
+      reason: "missing_canonical_due_at" as const,
+      frozenAt: "2026-08-20T00:00:00.000Z",
+    },
+  }));
+  const before = JSON.stringify(pending);
+  const html = render(pending, "all", "Australia/Melbourne", "24h", true);
+  assert.match(html, /等待自动生成/);
+  assert.equal((html.match(/>待自动生成<\/span>/g) ?? []).length, pending.length);
+  assert.doesNotMatch(html, /补截止时间|class="deadline-edit-button"|class="complete-button"|class="cannot-do-button"|<time/);
+  assert.equal(JSON.stringify(pending), before);
 });
 
 test("keeps legacy tasks visible but non-actionable without deadline-repair authority", () => {
@@ -275,7 +298,8 @@ test("keeps legacy tasks visible but non-actionable without deadline-repair auth
   };
   const html = render([legacy, managed, anchored]);
   assert.match(html, /待补截止时间/);
-  assert.equal((html.match(/>待补时间</g) ?? []).length, 3);
+  assert.equal((html.match(/<span class="due-label pending"[^>]*>待补截止时间<\/span>/g) ?? []).length, 1);
+  assert.equal((html.match(/<span class="due-label pending"[^>]*>待自动生成<\/span>/g) ?? []).length, 2);
   assert.doesNotMatch(html, /class="deadline-edit-button"/);
   assert.doesNotMatch(html, /class="complete-button"/);
   assert.doesNotMatch(html, /class="cannot-do-button"/);
@@ -287,7 +311,8 @@ test("offers exact deadline repair only for unbound legacy tasks when authorized
   const anchored = { ...task("anchored", "LP", "waiting", "规则文案"), anchorBookingId: "LES-1" };
   const html = render([legacy, managed, anchored], "all", "Australia/Melbourne", "24h", true);
   assert.equal((html.match(/class="deadline-edit-button"/g) ?? []).length, 1);
-  assert.match(html, /class="deadline-edit-button"[^>]*>补时间<\/button>/);
+  assert.match(html, /class="deadline-edit-button"[^>]*>补截止时间<\/button>/);
+  assert.doesNotMatch(html, />补时间<|>待补时间</);
 });
 
 test("category filtering is exact and completed tasks stay hidden", () => {
@@ -329,7 +354,7 @@ test("renders a cross-owner managed exam task identity as non-navigable text", (
     task("managed-exam", "考试", "today", "今天 18:00"),
   ], () => false);
   assert.match(html, /task-copy task-copy-static/);
-  assert.match(html, /<span class="task-copy task-copy-static"><strong>任务 managed-exam<\/strong>/);
+  assert.match(html, /<div class="task-copy task-copy-static"><strong>任务 managed-exam<\/strong>/);
   assert.doesNotMatch(html, /<button class="task-copy"/);
   assert.match(html, /aria-label="完成：任务 managed-exam"/);
 });
@@ -402,4 +427,56 @@ test("does not invent dates for legacy, cleared, or invalid task notes", () => {
     { completionNote: undefined, completionNoteUpdatedAt: "2026-08-12T08:00:00.000Z" },
     { completionNote: "历史备注", completionNoteUpdatedAt: "not-a-date" },
   ]) assert.doesNotMatch(render([{ ...base, ...note }]), /task-note-date|备注于/);
+});
+
+
+test("shows the exact trial lesson instant separately from the task deadline in the selected timezone", () => {
+  const trial = { ...task("lesson-clock", "试听", "upcoming", "", "2026-10-19T08:00:00.000Z"), ruleKey: "trial.prep", anchorBookingId: "SYNTH-BOOKING-1" };
+  const schedule = () => ({ startsAt: "2026-10-20T13:30:00.000Z" });
+  const melbourne = render([trial], "all", "Australia/Melbourne", "24h", false, schedule);
+  assert.match(melbourne, /试听上课：<time dateTime="2026-10-20T13:30:00.000Z">2026年10月21日 00:30<\/time> · 墨尔本/);
+  assert.match(melbourne, /class="due-label upcoming" dateTime="2026-10-19T08:00:00.000Z"/);
+  const beijing = render([trial], "all", "Asia/Shanghai", "12h", false, schedule);
+  assert.match(beijing, /试听上课：<time dateTime="2026-10-20T13:30:00.000Z">2026年10月20日 下午09:30<\/time> · 北京时间（中国）/);
+});
+
+test("does not show a trial lesson timestamp without a trusted schedule", () => {
+  const trial = task("no-lesson", "试听", "upcoming", "今天");
+  assert.doesNotMatch(render([trial]), /试听上课：/);
+  assert.doesNotMatch(render([trial], "all", "Australia/Melbourne", "24h", false, () => null), /试听上课：/);
+  assert.doesNotMatch(render([trial], "all", "Australia/Melbourne", "24h", false, () => ({ startsAt: "2026-10-21" })), /试听上课：/);
+});
+
+
+test("filters overdue, two-request-one-send and preparation actions separately", () => {
+  const source = [
+    { ...task("writing", "LP", "today", "今天"), ruleKey: "trial.manual-request.writing" },
+    { ...task("check", "LP", "overdue", "昨天"), ruleKey: "trial.jiaowubao.request-follow-up-n3" },
+    { ...task("prep", "LP", "today", "今天"), ruleKey: "trial.jiaowubao.prep-n1" },
+    task("other", "LP", "overdue", "昨天"),
+  ];
+  const followUp = render(source, "parent-follow-up");
+  assert.match(followUp, /任务 writing/);
+  assert.match(followUp, /任务 check/);
+  assert.doesNotMatch(followUp, /任务 prep|任务 other/);
+  const preparation = render(source, "preparation");
+  assert.match(preparation, /任务 prep/);
+  assert.doesNotMatch(preparation, /任务 writing|任务 check|任务 other/);
+  const overdue = render(source, "overdue");
+  assert.match(overdue, /任务 check/);
+  assert.match(overdue, /任务 other/);
+  assert.doesNotMatch(overdue, /任务 writing|任务 prep/);
+});
+
+
+test("source-managed unclosed tasks expose lesson locators without manual lifecycle controls", () => {
+  const item = { ...task("unclosed", "课后", "today", "", "2026-08-12T08:00:00.000Z"), ruleKey: "jiaowubao.unclosed", trigger: "2026-08-10 · 12345" };
+  const html = render([item], "all");
+  assert.match(html, /课节明细（日期 · 编号）/);
+  assert.match(html, /2026-08-10 · 12345/);
+  assert.match(html, /class="task-copy task-copy-static"/);
+  assert.match(html, /aria-expanded="false" aria-controls=/);
+  assert.match(html, /<ul id="[^"]+" hidden=""/);
+  assert.doesNotMatch(html, /<button class="task-copy"/);
+  assert.doesNotMatch(html, /编辑备注：|无法完成：|aria-label="完成：|恢复到待办：|补截止时间/);
 });

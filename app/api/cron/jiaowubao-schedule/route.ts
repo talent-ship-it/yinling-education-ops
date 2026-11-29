@@ -1,4 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { runWecomHandoverScheduleReconciliation } from "@/lib/wecom-handover-schedule-reconciliation";
 
 import { NextResponse } from "next/server";
 
@@ -16,6 +17,7 @@ import {
   type JiaowubaoScheduleHorizonCollectedPage,
 } from "@/lib/jiaowubao-open-api-schedule-snapshot";
 import { createJiaowubaoScheduleReader, type JiaowubaoScheduleReader } from "@/lib/jiaowubao-schedule-provider";
+import { runJiaowubaoScheduleHorizonCollection } from "@/lib/jiaowubao-schedule-horizon-runner";
 import {
   JIAOWUBAO_SCHEDULE_COLLECTION_RESERVE_MS,
   JIAOWUBAO_SCHEDULE_AUTHORITY_TIMEOUT_MS,
@@ -49,6 +51,8 @@ import {
   confirmJiaowubaoOpenApiScheduleSnapshotCurrent,
   getJiaowubaoOpenApiScheduleProjectionTarget,
   OpsStoreError,
+  readWecomHandoverScheduleInput,
+  saveWecomHandoverScheduleEvidence,
   prepareJiaowubaoOpenApiAuthority,
   projectJiaowubaoOpenApiAuthority,
   readJiaowubaoScheduleHorizonPages,
@@ -415,19 +419,6 @@ function canFetchNextHorizonPage(requests: number, deadlineAt: number) {
   ].every(Boolean);
 }
 
-async function advanceHorizonCollectionUntilBudget(
-  cursor: JiaowubaoScheduleHorizonCollectionReceipt,
-  context: HorizonCollectionContext,
-) {
-  let requests = 0;
-  while (cursor.state === "collecting") {
-    if (!canFetchNextHorizonPage(requests, context.deadlineAt)) return cursor;
-    cursor = await stageHorizonSourcePage(cursor, context);
-    requests += 1;
-  }
-  return cursor;
-}
-
 function shouldDeferHorizonAssembly(cursor: JiaowubaoScheduleHorizonCollectionReceipt, deadlineAt: number) {
   return [cursor.state !== "ready", !hasJiaowubaoScheduleTime(deadlineAt, 100_000)].some(Boolean);
 }
@@ -439,16 +430,28 @@ async function collectResumableHorizon(
   runKey: string,
   sourceReader: JiaowubaoScheduleReader,
 ) {
-  const initialCursor = await beginJiaowubaoScheduleHorizonCollection({
-    runKey,
-    window,
-    expectedCurrentRevision: currentRevision,
-    actor: ACTOR,
-  }, jiaowubaoScheduleRpcOptions(deadlineAt));
-  if (!validHorizonCollectionReceipt(initialCursor)) throw new Error("schedule_horizon_cursor_invalid");
-  const runId = initialCursor.runId;
-  const context = { runId, runKey, deadlineAt, parts: jiaowubaoScheduleCollectionWindows(window), sourceReader };
-  const cursor = await advanceHorizonCollectionUntilBudget(initialCursor, context);
+  const parts = jiaowubaoScheduleCollectionWindows(window);
+  const cursor = await runJiaowubaoScheduleHorizonCollection({
+    begin: async () => {
+      const receipt = await beginJiaowubaoScheduleHorizonCollection({
+        runKey,
+        window,
+        expectedCurrentRevision: currentRevision,
+        actor: ACTOR,
+      }, jiaowubaoScheduleRpcOptions(deadlineAt));
+      if (!validHorizonCollectionReceipt(receipt)) throw new Error("schedule_horizon_cursor_invalid");
+      return receipt;
+    },
+    abort: (runId) => abortJiaowubaoScheduleHorizonCollection({
+      runKey, runId, actor: ACTOR,
+    }, jiaowubaoScheduleRpcOptions(deadlineAt)),
+    stage: (position) => stageHorizonSourcePage(position, {
+      runId: position.runId, runKey, deadlineAt, parts, sourceReader,
+    }),
+    canFetchNextPage: (requests) => canFetchNextHorizonPage(requests, deadlineAt),
+  });
+  const runId = cursor.runId;
+  const context = { runId, runKey, deadlineAt, parts, sourceReader };
   if (shouldDeferHorizonAssembly(cursor, deadlineAt)) {
     return Object.freeze({ runId, cursor, snapshot: null });
   }
@@ -518,10 +521,31 @@ async function projectTrialHorizon(
   options: () => OpsRpcOptions,
   allowStalePinnedRevision: boolean,
 ) {
-  return runJiaowubaoTrialAutoSyncHorizon({
+  const rpcNames = new Set([
+    "get_jiaowubao_open_api_schedule_snapshot_window", "get_ops_state",
+    "sync_jiaowubao_trial_matches_atomic_v3", "get_jiaowubao_trial_sync_command_result",
+    "read_wecom_handover_schedule_input", "save_wecom_handover_schedule_evidence",
+  ]);
+  const checkedOptions = (): OpsRpcOptions => ({
+    ...options(),
+    onDiagnostic: ({ rpc, code, httpStatus, elapsedMs }) => {
+      if (!code || !rpcNames.has(rpc)) return;
+      console.error("jiaowubao_schedule_rpc_failed", {
+        rpc, code: /^[A-Z0-9]{5}$|^(?:timeout|deadline|cancelled|transport)$/u.test(code) ? code : "ops_rpc",
+        httpStatus, elapsedMs,
+      });
+    },
+  });
+  const trials = await runJiaowubaoTrialAutoSyncHorizon({
     snapshotRevision,
     windows: jiaowubaoScheduleCollectionWindows(window).map(jiaowubaoTrialProjectionWindow),
-  }, options, allowStalePinnedRevision ? window : null);
+  }, checkedOptions, allowStalePinnedRevision ? window : null);
+  const handovers = await runWecomHandoverScheduleReconciliation(snapshotRevision, {
+    readInput: (revision) => readWecomHandoverScheduleInput({ snapshotRevision: revision }, checkedOptions()),
+    save: (input) => saveWecomHandoverScheduleEvidence(input, checkedOptions()),
+    now: () => new Date(),
+  });
+  return { ...trials, handovers };
 }
 
 type AuthorityProjectionReceipt = Awaited<ReturnType<typeof projectAuthority>>;

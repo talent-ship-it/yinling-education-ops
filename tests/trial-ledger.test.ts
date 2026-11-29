@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   TRIAL_LEDGER_FIELDS,
   TrialLedgerError,
+  effectiveTrialResultStatus,
   normalizeTrialLedgerFieldValue,
   parseTrialLedgerCommand,
   trialLedgerCommandIntent,
@@ -12,7 +13,7 @@ import {
 
 const commandKey = "123e4567-e89b-42d3-a456-426614174000";
 
-test("the trial ledger exposes the exact 13 handbook columns as atomic fields", () => {
+test("the trial ledger exposes the handbook columns and LP finalized status as atomic fields", () => {
   assert.deepEqual(TRIAL_LEDGER_FIELDS, [
     "studentName",
     "guardianWechat",
@@ -26,6 +27,7 @@ test("the trial ledger exposes the exact 13 handbook columns as atomic fields", 
     "teacher",
     "resultStatus",
     "trialPaid",
+    "lpFinalized",
     "trialLedgerNote",
   ]);
 });
@@ -110,4 +112,39 @@ test("rejects extra command properties and reports stored manual values only", (
   assert.equal(trialLedgerStoredValue(item, "resultStatus"), "试听成功");
   assert.equal(trialLedgerStoredValue(item, "trialPaid"), false);
   assert.equal(trialLedgerStoredValue(item, "trialLedgerNote"), "Sales follow-up");
+});
+
+test("accepts cancelled and NIL trial results through field-level commands", () => {
+  for (const resultStatus of ["被家长取消", "NIL"] as const) {
+    const command = parseTrialLedgerCommand({
+      commandKey,
+      lpItemId: "LP-TRIAL-1",
+      field: "resultStatus",
+      expectedValue: resultStatus,
+      value: resultStatus,
+    });
+    assert.equal(command.expectedValue, resultStatus);
+    assert.equal(command.value, resultStatus);
+    for (const workflowType of ["试听 LP", "换老师试听"]) {
+      assert.equal(effectiveTrialResultStatus({ workflowType, resultStatus }), resultStatus);
+    }
+  }
+});
+
+test("LP finalized uses a nullable boolean command and its dedicated stored property", () => {
+  for (const value of [true, false, null]) {
+    const command = parseTrialLedgerCommand({ commandKey, lpItemId: "LP-TRIAL-1", field: "lpFinalized", expectedValue: null, value });
+    assert.equal(command.value, value ?? undefined);
+  }
+  assert.equal(trialLedgerStoredValue({ id: "LP-1", trialLpFinalized: true }, "lpFinalized"), true);
+  assert.equal(trialLedgerStoredValue({ id: "LP-1", trialLpFinalized: false }, "lpFinalized"), false);
+  assert.equal(trialLedgerStoredValue({ id: "LP-1" }, "lpFinalized"), undefined);
+  assert.throws(() => normalizeTrialLedgerFieldValue("lpFinalized", "true"), TrialLedgerError);
+});
+
+
+test("the original Tencent delayed-arrangement result remains a distinct editable trial status", () => {
+  const command = parseTrialLedgerCommand({ commandKey, lpItemId: "LP-TRIAL-1", field: "resultStatus", expectedValue: null, value: "延迟待安排" });
+  assert.equal(command.value, "延迟待安排");
+  assert.equal(effectiveTrialResultStatus({ workflowType: "试听 LP", resultStatus: "延迟待安排" }), "延迟待安排");
 });
