@@ -3955,7 +3955,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     : navigation.filter((item) => isTeacherView ? teacherSectionIds.has(item.id) : staffSectionIds.has(item.id)).filter((item) => TEMPORARY_VISIBLE_SECTION_IDS.has(item.id)),
   [canViewPayroll, isAdminView, isTeacherView, navigation]);
   const visibleMobileNavigation = useMemo(() => visibleNavigation.filter((item) => TEMPORARY_VISIBLE_SECTION_IDS.has(item.id)), [visibleNavigation]);
-  const canOpenAvaCalendar = isAdminView || isTeacherView || visibleNavigation.some((item) => item.id === "ava-calendar");
+  const canOpenAvaCalendar = isAdminView || (isTeacherView ? teacherSectionIds : staffSectionIds).has("ava-calendar");
   const avaCalendarLabel = displayPreferences.language === "en-AU" ? "AVA calendar" : "AVA日历";
   const scopedStudents = useMemo(() => {
     if (isAdminView) return recordStudents;

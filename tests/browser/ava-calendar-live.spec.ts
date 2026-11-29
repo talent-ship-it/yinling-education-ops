@@ -775,7 +775,7 @@ test("live reads never persist private DTOs or mutate the API and unmount cancel
   expect(await page.evaluate(() => Reflect.get(window, "syntheticStorageWrites"))).toBe(0);
   expect(methods.every((method) => method === "GET")).toBe(true);
   const before = reads;
-  await page.locator("#primary-navigation").getByRole("button", { name: /^(?:工作台|Workspace)$/ }).click();
+  await page.goto("/#section=dashboard");
   await expect(page.locator(".fc")).toHaveCount(0);
   await page.clock.fastForward(120000);
   expect(reads).toBe(before);
