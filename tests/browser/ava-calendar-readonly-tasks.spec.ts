@@ -142,13 +142,13 @@ test("entering AVA defers an already scheduled automatic task save", async ({ pa
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(page.getByText("课包续课跟进 · 合成课包", { exact: true })).toBeVisible();
   expect(result.writes).toEqual([]);
-  await page.locator("#primary-navigation").getByRole("button", { name: "AVA日历", exact: true }).click();
+  await page.goto("/#section=ava-calendar");
   await expect(page.locator("#main-content h1")).toHaveText("AVA日历");
   await flush(page);
   await info.attach("synthetic-methods.json", { body: JSON.stringify({ reads: result.reads, writes: result.writes }), contentType: "application/json" });
   expect(result.writes).toEqual([]);
   expect(result.versions.tasks).toBe(1);
-  await page.locator("#primary-navigation").getByRole("button", { name: "工作台", exact: true }).click();
+  await page.goto("/#section=dashboard");
   await flush(page);
   await expect.poll(() => result.writes.length).toBe(1);
   expect(result.writes[0]).toMatchObject({ method: "PUT", path: "/api/app-state", section: "#section=dashboard", body: { entity: "tasks", expectedVersion: 1 } });
@@ -185,7 +185,7 @@ test("explicit task completion still saves and its undo still saves from AVA", a
   await expect.poll(() => result.versions.tasks).toBe(2);
   expect(result.writes).toHaveLength(1);
   expect(result.writes[0].body.payload).toEqual(expect.arrayContaining([expect.objectContaining({ id: manualTask.id, status: "done" })]));
-  await page.locator("#primary-navigation").getByRole("button", { name: "AVA日历", exact: true }).click();
+  await page.goto("/#section=ava-calendar");
   await page.getByRole("button", { name: "撤销", exact: true }).click();
   await expect.poll(() => result.versions.tasks).toBe(3);
   await flush(page);
@@ -200,7 +200,7 @@ test("non-AVA navigation does not add a new automatic renewal trigger", async ({
   await openDashboard(page);
   await expect.poll(() => result.writes.length).toBe(1);
   await page.clock.setSystemTime(new Date("2026-10-13T02:00:00.000Z"));
-  await page.locator("#primary-navigation").getByRole("button", { name: "学生档案", exact: true }).click();
+  await page.goto("/#section=students");
   await flush(page);
   expect(result.writes).toHaveLength(1);
   expect(result.versions.tasks).toBe(2);
@@ -218,7 +218,7 @@ test("AVA blocks queued automatic reconciliation but retains an in-flight explic
   await expect(page.getByText("课包续课跟进 · 合成课包", { exact: true })).toBeVisible();
   await flush(page, 600);
   expect(result.writes).toHaveLength(1);
-  await page.locator("#primary-navigation").getByRole("button", { name: "AVA日历", exact: true }).click();
+  await page.goto("/#section=ava-calendar");
   release();
   await expect.poll(() => result.versions.tasks).toBe(2);
   await flush(page);

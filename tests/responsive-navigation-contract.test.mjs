@@ -286,7 +286,7 @@ test("keeps page navigation and classroom/API boundaries aligned for every signe
   const renderView = section(client, "const renderView = () => {", "const removeStudentCreationPending");
   assert.match(renderView, /if \(!canViewPayroll && active === "payroll"\) return renderDashboard\(\);/);
   assert.match(renderView, /!isAdminView[\s\S]*teacherSectionIds : staffSectionIds/);
-  assert.match(client, /const canOpenAvaCalendar = visibleNavigation\.some\(\(item\) => item\.id === "schedule"\)/);
+  assert.match(client, /const canOpenAvaCalendar = isAdminView \|\| isTeacherView \|\| visibleNavigation\.some\(\(item\) => item\.id === "ava-calendar"\)/);
   assert.match(renderView, /case "ava-calendar":\s*return canOpenAvaCalendar \?/);
 
   // Staff schedule pages must not expose a classroom action that can bounce
