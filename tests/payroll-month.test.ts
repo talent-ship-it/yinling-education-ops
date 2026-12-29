@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { mergeConcurrentPayload } from "../lib/concurrent-payload-merge";
 import { undoPayrollLocks } from "../lib/payroll-lock-undo";
-import { canPollAbsentPayrollMonth, createPayrollWriteGuard, loadCommittedPayrollForExport, createPayrollAbsentMonthWake, payrollUndoFailure, PayrollWriteConflict, previousMelbournePayrollMonth } from "../lib/payroll-month";
+import { canPollAbsentPayrollMonth, createPayrollWriteGuard, loadCommittedPayrollForExport, createPayrollAbsentMonthWake, payrollUndoFailure, payrollWriteRejection, PayrollWriteConflict, previousMelbournePayrollMonth } from "../lib/payroll-month";
 
 test("a local lock merged after a 409 cannot enter the salary workbook at the server version", async () => {
   const first = { id: "A", status: "需核对", amount: 40, bankAccount: "synthetic" };
@@ -83,6 +83,45 @@ test("a queued undo is retryable after a failed edit and never runs twice", asyn
   assert.equal(guard.ready(), false);
   assert.equal(await undo(), 1);
   assert.equal(guard.ready(), true);
+});
+
+test("a delayed 409 uses the newer polled payroll without applying the older response", () => {
+  const before = { id: "a", status: "可审核", note: "reviewed" };
+  const after = { ...before, status: "已锁定" };
+  const other = { ...before, id: "b", note: "newer" };
+  const latest = [after, other];
+  const current = { entity: "payroll", version: 6, updated_at: "", updated_by: "", payload: [after, { ...other, note: "older" }] };
+  const conflict = payrollWriteRejection(409, { current }, 5, 7, latest);
+  assert.ok(conflict);
+  assert.equal(conflict.current, null);
+  const retry = (rows: typeof latest) => payrollUndoFailure(conflict.error, () => undoPayrollLocks(rows, [{ before, after }])).retry;
+  assert.equal(retry(latest), true);
+  assert.equal(retry([{ ...after, note: "replaced" }, other]), false);
+  assert.equal(payrollWriteRejection(409, { current }, 5, 5, [after])?.current, current);
+  assert.equal(payrollWriteRejection(409, { current }, 5, 6, latest)?.error.hasCurrent, false);
+  assert.equal(payrollWriteRejection(409, {}, 5, 7, latest)?.error.hasCurrent, false);
+  assert.equal(payrollWriteRejection(409, { current }, 7, 7, latest)?.error.hasCurrent, false);
+  assert.equal(payrollWriteRejection(200, {}, 5, 5, latest), null);
+});
+
+test("permission loss rejects the write and queued undo without offering a retry", async () => {
+  for (const status of [401, 403, 409]) {
+    const current = { entity: "payroll", version: 6, payload: [], updated_at: "", updated_by: "" };
+    const result = payrollWriteRejection(status, { current, accessChanged: status === 409 }, 5, 7, []);
+    assert.ok(result);
+    assert.equal(result.current, null);
+    const guard = createPayrollWriteGuard();
+    const saving = guard.commit(async () => { throw result.error; });
+    const queued = guard.commit(async () => assert.fail("must not attempt undo"), "undo");
+    for (const request of [saving, queued]) {
+      await assert.rejects(request, (error) => {
+        const failure = payrollUndoFailure(error, () => assert.fail("no accessible locks"));
+        assert.match(failure.message, /权限/);
+        return !failure.retry && error === result.error;
+      });
+    }
+    assert.equal(guard.ready(), false);
+  }
 });
 
 test("an undo PUT conflict offers a manual retry only for a complete unchanged lock set", async () => {

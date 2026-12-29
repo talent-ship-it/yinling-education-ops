@@ -108,7 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow } from "@/lib/payroll-export";
-import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
+import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, payrollWriteRejection, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
 import { undoPayrollLocks, type PayrollLockReceipt } from "@/lib/payroll-lock-undo";
 import {
   currentJiaowubaoPayrollExportEvidence,
@@ -1010,10 +1010,21 @@ type SharedSyncState = "synced" | "saving" | "offline" | "error" | "conflict";
 
 type SharedStateDesired<T> = T | ((current: T) => T);
 
-function currentPayrollConflict<T>(row: RemoteStateRow<T> | undefined, accessChanged: boolean, version: number, value: T) {
-  if (accessChanged || row?.entity !== "payroll" || !Number.isSafeInteger(row.version) || !Array.isArray(row.payload)) return null;
-  if (row.version > version) return row;
-  return row.version === version && matchesCommittedSharedPayload("payroll", row.payload, value) ? row : null;
+type PayrollUndoRequest = {
+  month: string;
+  label: string;
+  receipts: PayrollLockReceipt<PayrollRow>[];
+  action: string;
+  detail: string;
+};
+
+function currentPayrollUndo(request: PayrollUndoRequest, payroll: PayrollRow[]) {
+  try {
+    undoPayrollLocks(payroll, request.receipts);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 type ToastState = {
@@ -1698,12 +1709,13 @@ function useSharedState<T>(
       const { response, body: receivedBody } = received;
       const body = receivedBody ?? {};
 
-      if (!optimistic && response.status === 409) {
-        const current = currentPayrollConflict<T>(body.current, body.accessChanged, versionRef.current, valueRef.current);
-        if (current) applyRemote(current);
-        onSync("conflict", "薪资保存冲突，请刷新后重新核对。");
-        const conflict = new PayrollWriteConflict(body.error || "薪资保存冲突", current !== null);
-        throw Object.assign(conflict, { sharedKnownConflict: true });
+      const rejection = optimistic ? null : payrollWriteRejection<T>(
+        response.status, body, baseline.version, versionRef.current, valueRef.current,
+      );
+      if (rejection) {
+        if (rejection.current) applyRemote(rejection.current);
+        onSync("conflict", rejection.error.message);
+        throw Object.assign(rejection.error, { sharedKnownConflict: true });
       }
       if (response.status === 409 && body.current) {
         const current = body.current as RemoteStateRow<T>;
@@ -2859,6 +2871,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const [renewals, , renewalsShared] = useSharedState("renewals", defaults.defaultRenewals, versionFor("renewals"), currentOperator, reportSharedSync);
   const [payrollState, , payrollShared] = useSharedState("payroll", defaults.defaultPayroll, versionFor("payroll"), currentOperator, reportSharedSync, false, undefined, false);
   const [payrollWrites] = useState(createPayrollWriteGuard);
+  const [payrollUndoRetries, setPayrollUndoRetries] = useState<PayrollUndoRequest[]>([]);
+  const [payrollUndoing, setPayrollUndoing] = useState(false);
   const payroll = useMemo(
     () => payrollState.filter((row): row is PayrollRow => !("kind" in row)),
     [payrollState],
@@ -2878,7 +2892,10 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ? (desired as (current: PayrollRow[]) => PayrollRow[])(currentSummaryRows)
         : desired;
       return [...nextSummaryRows, ...currentLedgerRows];
-    }), intent)
+    }), intent).catch((error: unknown) => {
+      if (error instanceof PayrollWriteConflict && !error.hasCurrent) setPayrollUndoRetries([]);
+      throw error;
+    })
   ), [commitPayroll, payrollWrites]);
   const [messages, , messagesShared] = useSharedState("messages", defaults.defaultMessages, versionFor("messages"), currentOperator, reportSharedSync);
   const [files, , filesShared] = useSharedState("files", defaults.defaultFiles, versionFor("files"), currentOperator, reportSharedSync);
@@ -10041,22 +10058,33 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ? "该老师当前只有待核对来源资料，不能锁定或付款。"
         : null;
     };
+    const retries = payrollUndoRetries.filter((request) =>
+      request.month === activePayrollMonth && currentPayrollUndo(request, payroll));
+    const undoLock = async (request: PayrollUndoRequest) => {
+      const revert = (current: PayrollRow[]) => undoPayrollLocks(current, request.receipts);
+      setPayrollUndoing(true);
+      setPayrollUndoRetries((items) => items.filter((item) => item !== request));
+      notify("正在撤销薪资锁定…");
+      try {
+        await mutatePayrollAndCommit(revert, "undo");
+      } catch (error) {
+        const failure = payrollUndoFailure(error, () => revert(getCurrentPayrollState()
+          .filter((item): item is PayrollRow => !("kind" in item))));
+        if (failure.retry) setPayrollUndoRetries((items) => [...items, request]);
+        notify(failure.message);
+        return;
+      } finally {
+        setPayrollUndoing(false);
+      }
+      addAudit(request.action, request.detail, "amber");
+      notify("已撤销薪资锁定");
+    };
     const notifyPayrollLock = (message: string, receipts: PayrollLockReceipt<PayrollRow>[], action: string, detail: string) => {
-      const revert = (current: PayrollRow[]) => undoPayrollLocks(current, receipts);
-      const undo = async () => {
-        notify("正在撤销薪资锁定…");
-        try {
-          await mutatePayrollAndCommit(revert, "undo");
-        } catch (error) {
-          const failure = payrollUndoFailure(error, () => revert(getCurrentPayrollState()
-            .filter((item): item is PayrollRow => !("kind" in item))));
-          notify(failure.message, failure.retry ? undo : undefined);
-          return;
-        }
-        addAudit(action, detail, "amber");
-        notify("已撤销薪资锁定");
-      };
-      notify(message, undo);
+      const { teacherId, teacherName } = receipts[0].after;
+      const first = teacherName ?? teacherById(teacherId)?.name ?? teacherId;
+      const label = receipts.length === 1 ? first : `${first} 等 ${receipts.length} 条薪资记录`;
+      const request = { month: activePayrollMonth, label, receipts, action, detail };
+      notify(message, () => void undoLock(request));
     };
     const revalidateJiaowubaoPayrollLock = async (rows: readonly PayrollRow[]) => {
       const reviewedFeed = jiaowubaoCompletedLessonFeed;
@@ -10264,7 +10292,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         notify("该月份的教务宝双源资料尚未完整读取，不能导出完整版。");
         return null;
       }
-      if (mode === "salary_month" && !payrollWrites.ready()) {
+      if (mode === "salary_month" && (retries.length || !payrollWrites.ready())) {
         notify("薪资尚未保存或存在冲突，请等待保存成功，或刷新后重新核对再导出。");
         return null;
       }
@@ -10479,6 +10507,13 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             </>
           }
         />
+        {retries.map((request) => (
+          <div className="form-notice" role="alert" key={request.receipts[0].after.id}>
+            <CircleAlert size={16} />
+            <span>{request.month} · {request.label} 的锁定尚未撤销。请核对后重试。</span>
+            <button type="button" className="text-button" disabled={payrollUndoing} onClick={() => void undoLock(request)}>重试撤销</button>
+          </div>
+        ))}
         {jiaowubaoCompletedLessonLoading ? (
           <div className="form-notice" role="status"><RefreshCw size={16} /> 正在读取 {activePayrollMonth} 的教务宝已消课快照…</div>
         ) : jiaowubaoCompletedLessonError ? (

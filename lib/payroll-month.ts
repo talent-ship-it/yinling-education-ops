@@ -1,10 +1,32 @@
 import { structurallyEqual } from "./concurrent-payload-merge";
-import { fetchJsonWithTimeout, type SharedStateFetch } from "./shared-state-recovery";
+import { fetchJsonWithTimeout, type SharedStateFetch, type SharedStateRow } from "./shared-state-recovery";
 
 export class PayrollWriteConflict extends Error {
   constructor(message: string, readonly hasCurrent: boolean) {
     super(message);
   }
+}
+
+export function payrollWriteRejection<T>(
+  status: number,
+  body: { current?: SharedStateRow<T>; accessChanged?: boolean; error?: string },
+  sentVersion: number,
+  version: number,
+  confirmed: T,
+) {
+  if (status === 401 || status === 403 || body.accessChanged) {
+    return { current: null, error: new PayrollWriteConflict("薪资访问权限已变化，请刷新后核对。", false) };
+  }
+  if (status !== 409) return null;
+  const row = body.current;
+  const valid = row?.entity === "payroll" && Array.isArray(row.payload)
+    && Number.isSafeInteger(row.version) && row.version >= sentVersion;
+  // A poll can overtake the PUT. Never roll it back or trust divergent data at the same version.
+  const hasCurrent = valid && (row.version !== version || structurallyEqual(row.payload, confirmed));
+  return {
+    current: valid && row.version > version ? row : null,
+    error: new PayrollWriteConflict(body.error || "薪资保存冲突", hasCurrent),
+  };
 }
 
 class PayrollUndoDeferredError extends Error {
