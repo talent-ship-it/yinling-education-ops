@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { payrollReviewRows } from "../lib/payroll-branch-review";
 
 import {
   completeJiaowubaoCompletedMonthEvidencePages,
@@ -260,6 +261,30 @@ test("rejects source-key components that could collide with its delimiters", () 
   item.branchId = "branch:one";
   item.sourceKey = `jwb-open-api:lesson:${item.branchId}:${item.calendarId}:${item.memberId}`;
   assert.throws(() => parseJiaowubaoCompletedMonthEvidencePage(feed), /sourceKey|branchId/);
+});
+
+test("review rows count a paired historical group once without clearing source issues", () => {
+  const lesson = lessonFeed();
+  const schedule = scheduleFeed();
+  const disputed = { teacherId: null, teacherName: null, teacherMatch: "ambiguous", blockedTeacherIds: ["tea-1"] };
+  const students = ["member-1", "member-2"].map((memberId) => ({
+    ...lesson.items[0], memberId, branchId: "~", sourceKey: `jwb-open-api:lesson:~:cal-1:${memberId}`,
+    teachers: [{ ...lesson.items[0].teachers[0], ...disputed }],
+  }));
+  const event = { ...schedule.items[0], teachers: [{ ...schedule.items[0].teachers[0], ...disputed }] };
+  const project = (timeTitle: string) => completeJiaowubaoCompletedMonthEvidencePages({
+    lessonPages: [parseJiaowubaoCompletedMonthEvidencePage({ ...lesson, rowCount: students.length, items: students })],
+    schedulePages: [parseJiaowubaoCompletedMonthEvidencePage({ ...schedule, items: [{ ...event, timeTitle }] })],
+  });
+  const month = project(event.timeTitle);
+  const [row] = payrollReviewRows(month, month.teachers);
+  assert.equal(row.lessonCount, 1);
+  assert.equal(row.summary.sourceLessonCount, 2);
+  assert.equal(row.summary.sourceHours, null);
+  assert.equal(row.summary.teacherId, null);
+  assert.ok(row.summary.unresolvedLessonCount > 0);
+  const conflict = project("20:00-21:00");
+  assert.equal(payrollReviewRows(conflict, conflict.teachers)[0].lessonCount, 2);
 });
 
 test("accepts only the reserved unknown-branch marker and keeps it review-only", () => {

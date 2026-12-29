@@ -1,5 +1,8 @@
 import { isJiaowubaoCompletedLessonUnknownBranchId as unknownBranch } from "./jiaowubao-completed-lesson-branch";
-import { matchesBranchCandidate, scheduleMatchesGroup, type JiaowubaoCompletedLessonTeacherSummary } from "./jiaowubao-completed-lesson-reconciliation";
+import {
+  jiaowubaoCompletedLessonTeacherIdentityKey as teacherKey,
+  matchesBranchCandidate, scheduleMatchesGroup, type JiaowubaoCompletedLessonTeacherSummary,
+} from "./jiaowubao-completed-lesson-reconciliation";
 import type { PayrollExportLessonEvidence as Lesson, PayrollExportScheduleEvidence as Schedule, PayrollExportTeacherLink as Link } from "./payroll-export";
 
 export type PayrollBranchReview = Readonly<{
@@ -153,6 +156,31 @@ export function payrollTeachers(input: {
       sourceLessonCount: draft.sourceLessonCount, unresolvedLessonCount: 0, unresolvedTrialLessonCount: 0,
       studentLineCount: draft.keys.size, missingStudentDisplayNameCount: 0 };
   });
+}
+
+export function payrollReviewRows(
+  feed: { items: readonly Lesson[]; scheduleEvents: readonly Schedule[] },
+  teachers: readonly PayrollTeacher[],
+) {
+  if (!teachers.length) return [];
+  // Reconciliation retains both records for an unknown branch. Only the review
+  // panel can count a matching schedule and its learner group as one lesson.
+  const paired = new Map<string, number>();
+  for (const { members, schedules } of indexEvents(feed.items, feed.scheduleEvents)) {
+    if (schedules.length !== 1 || !members.every((m) => unknownBranch(m.branchId))) continue;
+    const [event] = schedules;
+    if (!matchesBranchCandidate(event, members)) continue;
+    for (const role of event.teachers) {
+      const key = teacherKey(role);
+      if (members.every((m) => m.teachers.some((t) => t.role === role.role && teacherKey(t) === key))) {
+        paired.set(key, (paired.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  return teachers.map((summary) => ({
+    summary,
+    lessonCount: summary.sourceLessonCount - (summary.branchDraft ? 0 : paired.get(summary.identityKey) ?? 0),
+  }));
 }
 
 export function branchBlockReason(teacher: PayrollTeacher, row: ReviewTarget & { branchReview?: unknown }) {
