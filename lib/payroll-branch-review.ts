@@ -39,15 +39,16 @@ function matched(link: Link) {
   return link.teacherId && (link.teacherMatch === "unique_name" || link.teacherMatch === "source_id");
 }
 
-function eligible({ members, schedules }: Group, historical: boolean) {
+function eligible({ members, schedules }: Group, historical: boolean, id: string) {
   const first = members[0];
   const event = schedules[0];
-  if (!first || schedules.length !== 1 || !event.teachers.length) return false;
-  if (new Set(event.teachers.map((t) => t.teacherId)).size !== event.teachers.length) return false;
-  if (!event.teachers.every((t) => matched(t) && t.sourceTeacherHours !== null && !t.sourceTeacherHoursIssue)) return false;
+  if (!first || schedules.length !== 1) return false;
+  const roles = historical ? event.teachers : event.teachers.filter((role) => role.teacherId === id);
+  if (!roles.length || new Set(roles.map((t) => t.teacherId)).size !== roles.length) return false;
+  if (!roles.every((t) => matched(t) && t.sourceTeacherHours !== null && !t.sourceTeacherHoursIssue)) return false;
   if (!members.every((m) => m.branchId === first.branchId && m.displayStudentName?.trim() && m.hours !== null && !m.hoursIssue
-    && m.isTrial === first.isTrial && m.teachers.every((t) => matched(t)
-      && event.teachers.some((role) => role.role === t.role && role.teacherId === t.teacherId)))) return false;
+    && m.isTrial === first.isTrial && roles.every((role) => m.teachers.some((t) => matched(t)
+      && role.role === t.role && role.teacherId === t.teacherId)))) return false;
   return historical ? matchesBranchCandidate(event, members) : scheduleMatchesGroup(event, members);
 }
 
@@ -78,15 +79,17 @@ function teachersBySource(rows: readonly (Lesson | Schedule)[]) {
 function groupTeachers(group: Group, bySource: ReadonlyMap<string, ReadonlySet<string>>) {
   const roles = [...group.members, ...group.schedules].flatMap((row) => row.teachers);
   const ids = new Set<string>();
-  let conflict = false;
+  const conflicts = new Set<string>();
   for (const role of roles) {
     if (role.teacherId) ids.add(role.teacherId);
     const linked = role.sourceTeacherId && bySource.get(role.sourceTeacherId);
     if (!linked || (role.teacherId && linked.size === 1)) continue;
-    conflict = true;
-    for (const id of linked) ids.add(id);
+    for (const id of linked) {
+      ids.add(id);
+      conflicts.add(id);
+    }
   }
-  return { ids, conflict };
+  return { ids, conflicts };
 }
 
 function collectCredit(draft: Draft, group: Group, id: string, valid: boolean, historical: boolean) {
@@ -108,10 +111,11 @@ export function payrollBranchDrafts(items: readonly Lesson[], events: readonly S
   const bySource = teachersBySource([...items, ...events]);
   for (const group of indexEvents(items, events)) {
     const historical = group.members.some((m) => unknownBranch(m.branchId));
-    const { ids, conflict } = groupTeachers(group, bySource);
-    const valid = !conflict && eligible(group, historical);
+    const { ids, conflicts } = groupTeachers(group, bySource);
     for (const id of ids) {
-      if (historical || conflict) affected.add(id);
+      if (historical || conflicts.has(id)) affected.add(id);
+      const blocked = historical ? conflicts.size > 0 : conflicts.has(id);
+      const valid = !blocked && eligible(group, historical, id);
       const draft = drafts.get(id) ?? { sourceHours: 0, trialSourceHours: 0, sourceLessonCount: 0, candidates: 0, excluded: 0, keys: new Set<string>() };
       drafts.set(id, draft);
       collectCredit(draft, group, id, valid, historical);

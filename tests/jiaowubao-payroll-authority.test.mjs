@@ -162,6 +162,61 @@ test("a disputed directory ID blocks the month even when every branch is known",
   }), /source_unverified/);
 });
 
+function sharedRoleMonth(slot, firstBranch, sharedBranch = 1) {
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" },
+    { id: "T3", name: "Tutor Three", jwbSourceRow: "82" });
+  const shared = { cal_id: 901, branch_id: sharedBranch, time_title: "15:00",
+    teacher_id: 80, teacher_title: "Tutor Two", teacher_hour: 3 };
+  if (slot === "teacher") Object.assign(shared, { teacher_s: 80, teacher_s_title: "Tutor Two", teacher_s_hour: 3 });
+  const events = [
+    { teacher_id: null, branch_id: 1, time_title: "13:00" },
+    { cal_id: 902, branch_id: firstBranch, time_title: "14:00", teacher_id: 82, teacher_title: "Tutor Three" },
+    { ...shared, [slot === "teacher" ? "teacher_id" : slot]: 82, [`${slot}_title`]: "Tutor Three", [`${slot}_hour`]: 0.5 },
+  ];
+  const source = projectJiaowubaoCompletedLessonRecords({
+    records: events.map((event) => projectJiaowubaoCompletedLessonRecord({ ...lesson, ...event }, period)),
+    scheduleRecords: events.map((event) => projectJiaowubaoCompletedScheduleRecord({ ...schedule, ...event }, period)),
+    stateRows: rows,
+  });
+  const { row, branchReview } = historicalCandidate();
+  const locked = { ...row, teacherId: "T3", status: "已锁定", sourceHours: 1.5, sourceLessonCount: 2,
+    lines: source.items.slice(1).map((item) => ({ ...row.lines[0], sourceKey: item.sourceKey, hours: item.hours })),
+    ...(firstBranch == null ? { branchReview: { ...branchReview, teacherId: "T3" } } : {}) };
+  return { source, locked };
+}
+
+for (const slot of ["teacher_s", "teacher_t", "teacher"]) {
+  for (const branch of [1, null]) {
+    test(`a directory conflict does not block ${slot} in a known-branch lesson, other branch ${branch}`, () => {
+      const { source, locked } = sharedRoleMonth(slot, branch);
+      const owner = { ...summaryRow(projection()), status: "已锁定" };
+      assert.equal(owner.lines[0].sourceKey, source.items[0].sourceKey);
+      assert.throws(() => assertJiaowubaoPayrollProjectedSummary(owner, source), /source_unverified/);
+      assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, source));
+      for (const change of [{ sourceHours: 4 }, { lines: locked.lines.slice(0, 1) }, { sourceLessonCount: 1 }]) {
+        assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, ...change }, source), /source_unverified/);
+      }
+      if (branch == null) assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, branchReview: undefined }, source), /source_unverified/);
+    });
+  }
+}
+
+test("an independent role still requires matching evidence and its own valid hours", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", null);
+  const [first, second, shared] = source.scheduleEvents;
+  const [primary, assistant] = shared.teachers;
+  for (const change of [{ timeTitle: "18:00" }, { teachers: [primary] }, { teachers: [primary, { ...assistant, teacherId: "T2" }] },
+    { teachers: [primary, { ...assistant, sourceTeacherHours: null }] }, { teachers: [primary, { ...assistant, teacherMatch: "ambiguous" }] }]) {
+    const altered = { ...source, scheduleEvents: [first, second, { ...shared, ...change }] };
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, altered), /source_unverified/);
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, sourceHours: 1, sourceLessonCount: 1,
+      lines: locked.lines.slice(0, 1) }, altered), /source_unverified/);
+  }
+  const missing = sharedRoleMonth("teacher_s", null, null);
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(missing.locked, missing.source), /source_unverified/);
+});
+
 test("reviewing a branch cannot override a different teacher, ambiguous schedule or changed hours", () => {
   const { source, row, branchReview } = historicalCandidate();
   const confirmed = { ...row, status: "已锁定", branchReview };

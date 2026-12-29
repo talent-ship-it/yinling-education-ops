@@ -346,6 +346,23 @@ test("a disputed directory ID prevents payment for a name-only match", () => {
     rows: [{ ...input.rows[0], branchReview }, mixed.rows[1]] }), /分校/);
 });
 
+test("salary pays only the verified assistant in a known-branch lesson with a disputed primary", async () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const assistant = { ...teacher, role: "assistant" as const };
+  const disputed = { ...teacher, sourceTeacherId: "source-2", sourceTeacherName: "Disputed", teacherId: null,
+    teacherName: null, teacherMatch: "ambiguous", blockedTeacherIds: ["teacher-2"] };
+  const mixed = workbook({ ...base, lessons: base.lessons.map((item) => ({ ...item, teachers: [disputed, assistant] })),
+    schedules: [{ ...base.schedules[0], teachers: [{ ...disputed, sourceTeacherHours: 3 }, { ...assistant, sourceTeacherHours: 1 }] }] });
+  const result = await sheets({ ...mixed, exportMode: "salary_month", rows: [mixed.rows[0], input.rows[0]] });
+  const rows = result[0].rows;
+  assert.deepEqual(rows.find((r) => r[1] === "Teacher One")!.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
+  const pending = rows.find((r) => r[1] === "Disputed")!;
+  assert.equal(pending[3], 3);
+  assert.ok([4, 5, 6, 7, 10, 11, 12].every((index) => !pending[index]));
+  assert.match(String(pending[8]), /老师身份待核对/u);
+});
+
 test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
   const input = salaryInput();
   const row = input.rows[0];
