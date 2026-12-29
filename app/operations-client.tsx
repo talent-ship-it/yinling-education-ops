@@ -10555,11 +10555,11 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           <section className="panel" aria-label="教务宝待核对老师">
             <div className="panel-header"><div><h2>教务宝待核对老师</h2></div></div>
             <div className="payroll-line-list">
-              {sourceOnlyPayrollTeachers.map(({ summary, lessonCount }) => (
+              {sourceOnlyPayrollTeachers.map(({ summary, countLabel }) => (
                 <div className="payroll-line" key={summary.identityKey}>
                   <span><strong>{summary.sourceTeacherName ?? summary.teacherName ?? "未命名老师"}</strong></span>
                   <span>{summary.sourceHours === null ? "课时待核对" : formatHours(summary.sourceHours)}</span>
-                  <span>{lessonCount} 节课</span>
+                  <span>{countLabel}</span>
                   <span>{jiaowubaoCompletedLessonSourceReviewLabel(summary)}</span>
                 </div>
               ))}

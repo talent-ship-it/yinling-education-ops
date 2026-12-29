@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { payrollReviewRows } from "../lib/payroll-branch-review";
+import { payrollReviewRows, payrollTeachers } from "../lib/payroll-branch-review";
 
 import {
   completeJiaowubaoCompletedMonthEvidencePages,
@@ -278,13 +278,54 @@ test("review rows count a paired historical group once without clearing source i
   });
   const month = project(event.timeTitle);
   const [row] = payrollReviewRows(month, month.teachers);
-  assert.equal(row.lessonCount, 1);
+  assert.equal(row.countLabel, "1 节课");
   assert.equal(row.summary.sourceLessonCount, 2);
   assert.equal(row.summary.sourceHours, null);
   assert.equal(row.summary.teacherId, null);
   assert.ok(row.summary.unresolvedLessonCount > 0);
   const conflict = project("20:00-21:00");
-  assert.equal(payrollReviewRows(conflict, conflict.teachers)[0].lessonCount, 2);
+  assert.equal(payrollReviewRows(conflict, conflict.teachers)[0].countLabel, "2 条来源记录");
+});
+
+test("review rows retain conflicting roles for one teacher while pairing the independent primary", () => {
+  const lesson = lessonFeed();
+  const schedule = scheduleFeed();
+  const assistant = { role: "assistant", sourceTeacherId: "82", sourceTeacherName: "Tutor Three",
+    teacherId: "tea-3", teacherName: "Tutor Three", teacherMatch: "source_id" };
+  const third = { ...assistant, role: "third", sourceTeacherId: "83", teacherMatch: "unique_name" };
+  const item = { ...lesson.items[0], branchId: "~", sourceKey: "jwb-open-api:lesson:~:cal-1:member-1",
+    teachers: [...lesson.items[0].teachers, assistant, third] };
+  const event = { ...schedule.items[0], teachers: [...schedule.items[0].teachers,
+    { ...assistant, sourceTeacherHours: 0.5 }, { ...third, sourceTeacherHours: 0.75 }] };
+  const month = completeJiaowubaoCompletedMonthEvidencePages({
+    lessonPages: [parseJiaowubaoCompletedMonthEvidencePage({ ...lesson, items: [item] })],
+    schedulePages: [parseJiaowubaoCompletedMonthEvidencePage({ ...schedule, items: [event] })],
+  });
+  const rows = payrollReviewRows(month, payrollTeachers(month));
+  const conflict = rows.find((row) => row.summary.teacherId === "tea-3")!;
+  assert.equal(conflict.summary.sourceLessonCount, 3);
+  assert.equal(conflict.summary.sourceHours, null);
+  assert.equal(conflict.summary.branchDraft, undefined);
+  assert.equal(conflict.countLabel, "3 条来源记录");
+  assert.equal(rows.find((row) => row.summary.teacherId === "tea-1")?.countLabel, "1 节课");
+});
+
+test("review rows separate known and historical lessons from conflicting source records in the same month", () => {
+  const lesson = lessonFeed();
+  const schedule = scheduleFeed();
+  const items = ["branch-1", "~", "~"].map((branchId, i) => ({
+    ...lesson.items[0], branchId, calendarId: `cal-${i}`, sourceKey: `jwb-open-api:lesson:${branchId}:cal-${i}:member-1`,
+  }));
+  const events = items.map(({ calendarId, timeTitle }, i) => ({
+    ...schedule.items[0], calendarId, sourceKey: `jwb-open-api:schedule:${calendarId}`, timeTitle: i === 2 ? "20:00-21:00" : timeTitle,
+  }));
+  const month = completeJiaowubaoCompletedMonthEvidencePages({
+    lessonPages: [parseJiaowubaoCompletedMonthEvidencePage({ ...lesson, rowCount: items.length, items })],
+    schedulePages: [parseJiaowubaoCompletedMonthEvidencePage({ ...schedule, rowCount: events.length, items: events })],
+  });
+  assert.equal(month.teachers[0].sourceLessonCount, 5);
+  assert.equal(payrollReviewRows(month, month.teachers)[0].countLabel, "2 节课 · 2 条来源记录");
+  assert.equal(payrollReviewRows(month, payrollTeachers(month))[0].countLabel, "2 节课");
 });
 
 test("accepts only the reserved unknown-branch marker and keeps it review-only", () => {
