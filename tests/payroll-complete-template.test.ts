@@ -363,6 +363,20 @@ test("salary pays only the verified assistant in a known-branch lesson with a di
   assert.match(String(pending[8]), /老师身份待核对/u);
 });
 
+test("salary rejects two roles resolving to one teacher even when their combined hours equal a lock", async () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const assistant = { ...teacher, role: "assistant" as const };
+  const third = { ...teacher, role: "third" as const, sourceTeacherId: "source-3", teacherMatch: "unique_name" };
+  const duplicate = workbook({ ...base, lessons: base.lessons.map((item) => ({ ...item, teachers: [assistant, third] })),
+    schedules: [{ ...base.schedules[0], teachers: [assistant, third].map((role) => ({ ...role, sourceTeacherHours: 0.5 })) }] });
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence: duplicate.evidence }), /不能导出工资/);
+  const pending = await sheets({ ...duplicate, exportMode: "salary_month" });
+  const row = pending[0].rows.find((r) => r[1] === "Teacher One")!;
+  assert.ok([4, 5, 6, 7, 10, 11, 12].every((index) => !row[index]));
+  assert.equal((await sheets(duplicate)).length, 4);
+});
+
 test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
   const input = salaryInput();
   const row = input.rows[0];

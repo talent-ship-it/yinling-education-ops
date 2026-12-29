@@ -5,6 +5,7 @@ const { assertJiaowubaoPayrollAuthority, assertJiaowubaoPayrollProjectedSummary 
 const { projectJiaowubaoCompletedLessonRecord } = await import("../lib/jiaowubao-completed-lessons.ts");
 const { projectJiaowubaoCompletedScheduleRecord } = await import("../lib/jiaowubao-completed-schedule.ts");
 const { projectJiaowubaoCompletedLessonRecords } = await import("../lib/jiaowubao-completed-lesson-projection.ts");
+const { payrollTeachers } = await import("../lib/payroll-branch-review.ts");
 
 const period = { start: "2026-09-01", end: "2026-09-30" };
 const lesson = {
@@ -162,7 +163,7 @@ test("a disputed directory ID blocks the month even when every branch is known",
   }), /source_unverified/);
 });
 
-function sharedRoleMonth(slot, firstBranch, sharedBranch = 1) {
+function sharedRoleMonth(slot, firstBranch, sharedBranch = 1, extra = {}) {
   const rows = structuredClone(stateRows);
   rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" },
     { id: "T3", name: "Tutor Three", jwbSourceRow: "82" });
@@ -172,7 +173,7 @@ function sharedRoleMonth(slot, firstBranch, sharedBranch = 1) {
   const events = [
     { teacher_id: null, branch_id: 1, time_title: "13:00" },
     { cal_id: 902, branch_id: firstBranch, time_title: "14:00", teacher_id: 82, teacher_title: "Tutor Three" },
-    { ...shared, [slot === "teacher" ? "teacher_id" : slot]: 82, [`${slot}_title`]: "Tutor Three", [`${slot}_hour`]: 0.5 },
+    { ...shared, [slot === "teacher" ? "teacher_id" : slot]: 82, [`${slot}_title`]: "Tutor Three", [`${slot}_hour`]: 0.5, ...extra },
   ];
   const source = projectJiaowubaoCompletedLessonRecords({
     records: events.map((event) => projectJiaowubaoCompletedLessonRecord({ ...lesson, ...event }, period)),
@@ -201,6 +202,34 @@ for (const slot of ["teacher_s", "teacher_t", "teacher"]) {
     });
   }
 }
+
+const duplicateRole = { teacher_t: 83, teacher_t_title: "Tutor Three", teacher_t_hour: 0.75 };
+
+test("two roles resolving to one teacher cannot be locked as a combined or partial known-branch month", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", 1, 1, duplicateRole);
+  const roles = source.scheduleEvents[2].teachers.slice(1);
+  assert.deepEqual(roles.map((t) => [t.teacherId, t.teacherMatch]), [["T3", "source_id"], ["T3", "unique_name"]]);
+  const raw = source.teachers.find((teacher) => teacher.teacherId === "T3");
+  const combined = { ...locked, sourceHours: raw.sourceHours, sourceLessonCount: raw.sourceLessonCount };
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(combined, source), /source_unverified/);
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, sourceHours: 1, sourceLessonCount: 1,
+    lines: locked.lines.slice(0, 1) }, source), /source_unverified/);
+  assert.equal(payrollTeachers(source).find((t) => t.teacherId === "T3").unresolvedLessonCount, 1);
+});
+
+test("a repeated teacher stays pending without blocking a separate verified primary", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", 1, 1, { ...duplicateRole, teacher_id: 81 });
+  const primary = { ...locked, teacherId: "T2", sourceHours: 3, sourceLessonCount: 1, lines: locked.lines.slice(1) };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(primary, source));
+  assert.equal(payrollTeachers(source).find((t) => t.teacherId === "T3").unresolvedLessonCount, 1);
+});
+
+test("a repeated teacher role cannot be cleared by a branch review on another lesson", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", null, 1, duplicateRole);
+  const clean = { ...locked, sourceHours: 1, sourceLessonCount: 1, lines: locked.lines.slice(0, 1) };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...clean, status: "需核对" }, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(clean, source), /source_unverified/);
+});
 
 test("an independent role still requires matching evidence and its own valid hours", () => {
   const { source, locked } = sharedRoleMonth("teacher_s", null);

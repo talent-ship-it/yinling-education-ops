@@ -44,7 +44,7 @@ function eligible({ members, schedules }: Group, historical: boolean, id: string
   const event = schedules[0];
   if (!first || schedules.length !== 1) return false;
   const roles = historical ? event.teachers : event.teachers.filter((role) => role.teacherId === id);
-  if (!roles.length || new Set(roles.map((t) => t.teacherId)).size !== roles.length) return false;
+  if (!roles.length) return false;
   if (!roles.every((t) => matched(t) && t.sourceTeacherHours !== null && !t.sourceTeacherHoursIssue)) return false;
   if (!members.every((m) => m.branchId === first.branchId && m.displayStudentName?.trim() && m.hours !== null && !m.hoursIssue
     && m.isTrial === first.isTrial && roles.every((role) => m.teachers.some((t) => matched(t)
@@ -76,11 +76,25 @@ function teachersBySource(rows: readonly (Lesson | Schedule)[]) {
   return bySource;
 }
 
-function groupTeachers(group: Group, bySource: ReadonlyMap<string, ReadonlySet<string>>) {
-  const roles = [...group.members, ...group.schedules].flatMap((row) => row.teachers);
-  const ids = new Set<string>();
+function repeatedTeacherIds(rows: readonly (Lesson | Schedule)[]) {
   const conflicts = new Set<string>();
-  for (const role of roles) {
+  for (const row of rows) {
+    // The same role repeats for every learner. Only compare roles within one record.
+    const seen = new Set<string>();
+    for (const { teacherId } of row.teachers) {
+      if (!teacherId) continue;
+      if (seen.has(teacherId)) conflicts.add(teacherId);
+      seen.add(teacherId);
+    }
+  }
+  return conflicts;
+}
+
+function groupTeachers(group: Group, bySource: ReadonlyMap<string, ReadonlySet<string>>) {
+  const rows = [...group.members, ...group.schedules];
+  const ids = new Set<string>();
+  const conflicts = repeatedTeacherIds(rows);
+  for (const role of rows.flatMap((row) => row.teachers)) {
     if (role.teacherId) ids.add(role.teacherId);
     const linked = role.sourceTeacherId && bySource.get(role.sourceTeacherId);
     if (!linked || (role.teacherId && linked.size === 1)) continue;
