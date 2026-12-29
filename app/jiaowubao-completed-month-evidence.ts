@@ -134,7 +134,7 @@ const SCHEDULE_FIELDS = new Set([
   "sourceKey", "calendarId", "lessonDate", "timeTitle", "courseId", "courseTitle", "teamId", "teamTitle", "teachers",
 ]);
 const TEACHER_FIELDS = new Set([
-  "role", "sourceTeacherId", "sourceTeacherName", "teacherId", "teacherName", "teacherMatch",
+  "role", "sourceTeacherId", "sourceTeacherName", "teacherId", "teacherName", "teacherMatch", "blockedTeacherIds",
 ]);
 const SCHEDULE_TEACHER_FIELDS = new Set([...TEACHER_FIELDS, "sourceTeacherHours", "sourceTeacherHoursIssue"]);
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/u;
@@ -227,6 +227,14 @@ function role(value: unknown) {
   return value;
 }
 
+function teacherConflicts(teacher: Record<string, unknown>) {
+  const ids = teacher.blockedTeacherIds;
+  if (ids === undefined) return {};
+  if (teacher.teacherMatch !== "ambiguous" || !teacher.sourceTeacherId || !Array.isArray(ids)
+    || !ids.length || new Set(ids).size !== ids.length) throw new Error("老师冲突资料格式无效。");
+  return { blockedTeacherIds: Object.freeze(ids.map((value) => id(value, "teacherId", true)!)) };
+}
+
 function parsedTeacher(value: unknown, schedule: boolean): JiaowubaoCompletedLessonTeacherLink | JiaowubaoCompletedScheduleTeacherEvidence {
   const teacher = object(value);
   if (!teacher) throw new Error("老师来源资料格式无效。");
@@ -238,6 +246,7 @@ function parsedTeacher(value: unknown, schedule: boolean): JiaowubaoCompletedLes
     teacherId: id(teacher.teacherId, "teacherId"),
     teacherName: text(teacher.teacherName, "teacherName"),
     teacherMatch: match(teacher.teacherMatch, "teacherMatch"),
+    ...teacherConflicts(teacher),
     ...(schedule ? (() => {
       const evidence = snapshotJiaowubaoOptionalHour(teacher.sourceTeacherHours, teacher.sourceTeacherHoursIssue);
       return { sourceTeacherHours: evidence.hours, sourceTeacherHoursIssue: evidence.hoursIssue ?? null };

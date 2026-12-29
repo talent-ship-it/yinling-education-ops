@@ -1,6 +1,6 @@
 import type {
   JiaowubaoCompletedLessonRecord,
-  JiaowubaoCompletedLessonTeacherRole,
+  JiaowubaoCompletedLessonSourceTeacher,
 } from "@/lib/jiaowubao-completed-lessons";
 import type { JiaowubaoCompletedScheduleRecord } from "@/lib/jiaowubao-completed-schedule";
 import type { JiaowubaoHourIssue } from "@/lib/jiaowubao-hour-evidence";
@@ -8,6 +8,7 @@ import {
   reconcileJiaowubaoCompletedLessonEvidence,
   type JiaowubaoCompletedLessonMatch,
   type JiaowubaoCompletedLessonReconciliation,
+  type JiaowubaoCompletedLessonTeacherLink,
   type JiaowubaoCourseIds,
   type JiaowubaoCompletedScheduleEventEvidence,
   type JiaowubaoCompletedScheduleTeacherEvidence,
@@ -27,14 +28,7 @@ import {
 type JsonRecord = Record<string, unknown>;
 type MatchStrategy = JiaowubaoCompletedLessonMatch;
 
-export type JiaowubaoCompletedLessonProjectionTeacher = Readonly<{
-  role: JiaowubaoCompletedLessonTeacherRole;
-  sourceTeacherId: string | null;
-  sourceTeacherName: string | null;
-  teacherId: string | null;
-  teacherName: string | null;
-  teacherMatch: MatchStrategy;
-}>;
+export type JiaowubaoCompletedLessonProjectionTeacher = JiaowubaoCompletedLessonTeacherLink;
 
 export type JiaowubaoCompletedLessonProjectionItem = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
@@ -234,6 +228,20 @@ function resolveStudent(recordValue: JiaowubaoCompletedLessonRecord, lookup: Ent
   return resolveEntity({ sourceId: recordValue.memberId, sourceName: recordValue.memberName, lookup, sourceIdDisambiguatesName: true });
 }
 
+function projectTeacher(source: JiaowubaoCompletedLessonSourceTeacher, lookup: EntityLookup): JiaowubaoCompletedLessonProjectionTeacher {
+  const teacher = resolveEntity({ sourceId: source.id, sourceName: source.name, lookup });
+  const blocked = teacher.match === "ambiguous" && source.id ? lookup.idsBySourceId.get(source.id) : undefined;
+  return Object.freeze({
+    role: source.role,
+    sourceTeacherId: source.id,
+    sourceTeacherName: source.name,
+    teacherId: teacher.id,
+    teacherName: teacher.name,
+    teacherMatch: teacher.match,
+    ...(blocked?.length ? { blockedTeacherIds: Object.freeze([...blocked]) } : {}),
+  });
+}
+
 export function projectJiaowubaoCompletedLessonRecords(input: Readonly<{
   records: readonly JiaowubaoCompletedLessonRecord[];
   scheduleRecords?: readonly JiaowubaoCompletedScheduleRecord[];
@@ -251,17 +259,7 @@ export function projectJiaowubaoCompletedLessonRecords(input: Readonly<{
       ?? (courseTitleTrialIdentity
         ? jiaowubaoTrialStudentNameFromCourseTitle(recordValue.courseTitle) ?? null
         : recordValue.memberName);
-    const teachers = Object.freeze(recordValue.teachers.map((sourceTeacher) => {
-      const teacher = resolveEntity({ sourceId: sourceTeacher.id, sourceName: sourceTeacher.name, lookup: teacherLookup });
-      return Object.freeze({
-        role: sourceTeacher.role,
-        sourceTeacherId: sourceTeacher.id,
-        sourceTeacherName: sourceTeacher.name,
-        teacherId: teacher.id,
-        teacherName: teacher.name,
-        teacherMatch: teacher.match,
-      });
-    }));
+    const teachers = Object.freeze(recordValue.teachers.map((source) => projectTeacher(source, teacherLookup)));
     return Object.freeze({
       sourceKey: recordValue.sourceKey,
       branchId: recordValue.branchId,
@@ -295,19 +293,11 @@ export function projectJiaowubaoCompletedLessonRecords(input: Readonly<{
     courseTitle: recordValue.courseTitle,
     teamId: recordValue.teamId,
     teamTitle: recordValue.teamTitle,
-    teachers: Object.freeze(recordValue.teachers.map((sourceTeacher) => {
-      const teacher = resolveEntity({ sourceId: sourceTeacher.id, sourceName: sourceTeacher.name, lookup: teacherLookup });
-      return Object.freeze({
-        role: sourceTeacher.role,
-        sourceTeacherId: sourceTeacher.id,
-        sourceTeacherName: sourceTeacher.name,
-        sourceTeacherHours: sourceTeacher.hours,
-        ...(sourceTeacher.hoursIssue ? { sourceTeacherHoursIssue: sourceTeacher.hoursIssue } : {}),
-        teacherId: teacher.id,
-        teacherName: teacher.name,
-        teacherMatch: teacher.match,
-      });
-    })),
+    teachers: Object.freeze(recordValue.teachers.map((source) => Object.freeze({
+      ...projectTeacher(source, teacherLookup),
+      sourceTeacherHours: source.hours,
+      ...(source.hoursIssue ? { sourceTeacherHoursIssue: source.hoursIssue } : {}),
+    }))),
   } satisfies JiaowubaoCompletedScheduleProjectionEvent)));
   const reconciliation: JiaowubaoCompletedLessonReconciliation = reconcileJiaowubaoCompletedLessonEvidence(items, scheduleEvents);
   const counts = (value: MatchStrategy) => items.filter((item) => item.studentMatch === value).length;

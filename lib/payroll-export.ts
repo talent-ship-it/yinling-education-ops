@@ -34,6 +34,7 @@ export type PayrollExportTeacherLink = Readonly<{
   teacherId: string | null;
   teacherName: string | null;
   teacherMatch: string;
+  blockedTeacherIds?: readonly string[];
 }>;
 
 export type PayrollExportRow = Readonly<{

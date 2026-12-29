@@ -124,6 +124,44 @@ test("a conflicting name still blocks the teacher linked by the same source ID, 
   }
 });
 
+test("a source ID conflict blocks a teacher whose valid lesson only has a name", () => {
+  const { row, branchReview } = historicalCandidate();
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" });
+  const first = { teacher_id: undefined, time_title: "14:00" };
+  const valid = projection({ ...first, branch_id: undefined, hours: 2 }, first, rows);
+  const locked = { ...row, status: "已锁定", branchReview };
+  assert.equal(valid.items[0].teachers[0].teacherMatch, "unique_name");
+  assert.equal(valid.items[0].teachers[0].sourceTeacherId, null);
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, valid));
+  for (const branch_id of [null, 1]) {
+    const conflict = { cal_id: 901, time_title: "15:00", teacher_title: "Tutor Two" };
+    const disputed = projection({ ...conflict, branch_id }, conflict, rows);
+    const mixed = { ...valid, items: [...valid.items, ...disputed.items],
+      scheduleEvents: [...valid.scheduleEvents, ...disputed.scheduleEvents] };
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, mixed));
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, mixed), /source_unverified/);
+    for (const item of [disputed.items[0], disputed.scheduleEvents[0]]) {
+      assert.equal(item.teachers[0].teacherId, null);
+      assert.equal(item.teachers[0].teacherMatch, "ambiguous");
+      assert.deepEqual(item.teachers[0].blockedTeacherIds, ["T1"]);
+    }
+  }
+});
+
+test("a disputed directory ID blocks the month even when every branch is known", () => {
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" });
+  const valid = projection({ teacher_id: null }, { teacher_id: null }, rows);
+  const conflict = { cal_id: 901, teacher_title: "Tutor Two" };
+  const disputed = projection(conflict, conflict, rows);
+  const locked = { ...summaryRow(valid), status: "已锁定" };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, valid));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, {
+    ...valid, items: [...valid.items, ...disputed.items], scheduleEvents: [...valid.scheduleEvents, ...disputed.scheduleEvents],
+  }), /source_unverified/);
+});
+
 test("reviewing a branch cannot override a different teacher, ambiguous schedule or changed hours", () => {
   const { source, row, branchReview } = historicalCandidate();
   const confirmed = { ...row, status: "已锁定", branchReview };

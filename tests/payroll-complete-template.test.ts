@@ -327,6 +327,25 @@ test("a disputed role blocks a reviewed salary by its source ID without reassign
   assert.match(JSON.stringify(pending), /老师身份待核对/u);
 });
 
+test("a disputed directory ID prevents payment for a name-only match", () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const valid = { ...teacher, teacherMatch: "unique_name", sourceTeacherId: null };
+  const disputed = { ...teacher, teacherMatch: "ambiguous", teacherId: null, teacherName: null,
+    sourceTeacherName: "Other", blockedTeacherIds: [teacher.teacherId] };
+  const mixed = workbook({ ...base, lessons: [
+    ...base.lessons.map((item) => ({ ...item, branchId: "~", teachers: [valid] })),
+    { ...base.lessons[0], sourceKey: "lesson-2", calendarId: "cal-2", teachers: [disputed] },
+  ], schedules: [
+    { ...base.schedules[0], teachers: [{ ...valid, sourceTeacherHours: 1 }] },
+    { ...base.schedules[0], sourceKey: "schedule-2", calendarId: "cal-2", teachers: [{ ...disputed, sourceTeacherHours: 3 }] },
+  ] });
+  const branchReview = { teacherId: teacher.teacherId, month: input.month, branch: "North", reviewedBy: "admin",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: base.revision!, sourceProjectionRevision: base.projectionRevision! };
+  assert.throws(() => buildPayrollXlsx({ ...mixed, exportMode: "salary_month",
+    rows: [{ ...input.rows[0], branchReview }, mixed.rows[1]] }), /分校/);
+});
+
 test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
   const input = salaryInput();
   const row = input.rows[0];

@@ -25,6 +25,7 @@ export type JiaowubaoCompletedLessonTeacherLink = Readonly<{
   teacherId: string | null;
   teacherName: string | null;
   teacherMatch: JiaowubaoCompletedLessonMatch;
+  blockedTeacherIds?: readonly string[];
 }>;
 
 export type JiaowubaoCourseIds = Readonly<{
