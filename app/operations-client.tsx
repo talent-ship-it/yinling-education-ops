@@ -108,7 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow } from "@/lib/payroll-export";
-import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, previousMelbournePayrollMonth } from "@/lib/payroll-month";
+import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, PayrollUndoDeferredError, previousMelbournePayrollMonth } from "@/lib/payroll-month";
 import { undoPayrollLocks, type PayrollLockReceipt } from "@/lib/payroll-lock-undo";
 import {
   currentJiaowubaoPayrollExportEvidence,
@@ -2862,7 +2862,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const commitPayroll = payrollShared.mutateAndCommit;
   const getCurrentPayrollState = payrollShared.getCurrentValue;
   const getCurrentPayrollVersion = payrollShared.getCurrentVersion;
-  const mutatePayrollAndCommit = useCallback((desired: SharedStateDesired<PayrollRow[]>) => (
+  const mutatePayrollAndCommit = useCallback((desired: SharedStateDesired<PayrollRow[]>, intent: "write" | "undo" = "write") => (
     payrollWrites.commit(() => commitPayroll((current) => {
       const currentSummaryRows = current.filter((row): row is PayrollRow => !("kind" in row));
       const currentLedgerRows = current.filter((row): row is TeacherPayrollLedgerRow => "kind" in row);
@@ -2870,7 +2870,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ? (desired as (current: PayrollRow[]) => PayrollRow[])(currentSummaryRows)
         : desired;
       return [...nextSummaryRows, ...currentLedgerRows];
-    }))
+    }), intent)
   ), [commitPayroll, payrollWrites]);
   const [messages, , messagesShared] = useSharedState("messages", defaults.defaultMessages, versionFor("messages"), currentOperator, reportSharedSync);
   const [files, , filesShared] = useSharedState("files", defaults.defaultFiles, versionFor("files"), currentOperator, reportSharedSync);
@@ -10068,6 +10068,21 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     const hasUnresolvedJiaowubaoEvidence = (row: PayrollDisplayRow) => {
       return jiaowubaoPayrollLockBlockReason(row) !== null;
     };
+    const notifyPayrollLock = (message: string, receipts: PayrollLockReceipt<PayrollRow>[], action: string, detail: string) => {
+      const undo = async () => {
+        notify("正在撤销薪资锁定…");
+        try {
+          await mutatePayrollAndCommit((current) => undoPayrollLocks(current, receipts), "undo");
+        } catch (error) {
+          if (error instanceof PayrollUndoDeferredError) notify(error.message, undo);
+          else notify(error instanceof Error ? `撤销失败：${error.message}` : "撤销薪资锁定失败");
+          return;
+        }
+        addAudit(action, detail, "amber");
+        notify("已撤销薪资锁定");
+      };
+      notify(message, undo);
+    };
     const lockPayrollRow = (target: PayrollDisplayRow) => {
       const lockBlockReason = jiaowubaoPayrollLockBlockReason(target);
       if (lockBlockReason) {
@@ -10140,15 +10155,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               `${teacherName} · ${formatMoney(row.amount, row.currency)}`,
               "green",
             );
-            notify("已锁定本月薪资记录", () => {
-              void mutatePayrollAndCommit((current) => undoPayrollLocks(current, lockReceipts))
-                .then(() => addAudit(
-                  "撤销锁定薪资记录",
-                  `${teacherName} · ${formatMoney(row.amount, row.currency)}`,
-                  "amber",
-                ))
-                .catch((error) => notify(error instanceof Error ? `撤销失败：${error.message}` : "撤销锁定薪资记录失败"));
-            });
+            notifyPayrollLock("已锁定本月薪资记录", lockReceipts, "撤销锁定薪资记录", `${teacherName} · ${formatMoney(row.amount, row.currency)}`);
           } catch (error) {
             notify(error instanceof Error ? `薪资锁定保存失败：${error.message}` : "薪资锁定保存失败");
           }
@@ -10224,15 +10231,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               return next;
             });
             addAudit("批量锁定薪资", `${readyRows.length} 条可审核记录`, "green");
-            notify(`已锁定 ${readyRows.length} 条可审核记录`, () => {
-              void mutatePayrollAndCommit((current) => undoPayrollLocks(current, lockReceipts))
-                .then(() => addAudit(
-                  "撤销批量锁定薪资",
-                  `${readyRows.length} 条记录恢复原状态`,
-                  "amber",
-                ))
-                .catch((error) => notify(error instanceof Error ? `撤销失败：${error.message}` : "撤销批量锁定薪资失败"));
-            });
+            notifyPayrollLock(`已锁定 ${readyRows.length} 条可审核记录`, lockReceipts, "撤销批量锁定薪资", `${readyRows.length} 条记录恢复原状态`);
           } catch (error) {
             notify(error instanceof Error ? `批量锁定薪资保存失败：${error.message}` : "批量锁定薪资保存失败");
           }

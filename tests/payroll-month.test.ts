@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { mergeConcurrentPayload } from "../lib/concurrent-payload-merge";
+import { undoPayrollLocks } from "../lib/payroll-lock-undo";
 import { canPollAbsentPayrollMonth, createPayrollWriteGuard, loadCommittedPayrollForExport, createPayrollAbsentMonthWake, previousMelbournePayrollMonth } from "../lib/payroll-month";
 
 test("a local lock merged after a 409 cannot enter the salary workbook at the server version", async () => {
@@ -29,6 +30,59 @@ test("a local lock merged after a 409 cannot enter the salary workbook at the se
   const confirmed = await loadCommittedPayrollForExport(read, 4, saved);
   assert.deepEqual(confirmed, saved);
   assert.notEqual(confirmed[0], saved[0]);
+});
+
+test("single and batch undo wait for an unrelated edit and use the latest confirmed rows", async () => {
+  for (const count of [1, 2]) {
+    const guard = createPayrollWriteGuard();
+    const receipts = Array.from({ length: count }, (_, index) => {
+      const before = { id: String(index), status: "可审核", note: "reviewed" };
+      return { before, after: { ...before, status: "已锁定" } };
+    });
+    const other = { id: "other", status: "需核对", note: "saved edit" };
+    let rows = receipts.map(({ after }) => after);
+    const edit = Promise.withResolvers<void>();
+    const undo = Promise.withResolvers<void>();
+    const saving = guard.commit(async () => {
+      await edit.promise;
+      rows = [other, ...rows];
+    });
+    let attempted = 0;
+    const reverting = guard.commit(async () => {
+      attempted++;
+      const next = undoPayrollLocks(rows, receipts);
+      await undo.promise;
+      rows = next;
+    }, "undo");
+    assert.equal(attempted, 0);
+    edit.resolve();
+    await saving;
+    const exportableDuringUndo = guard.ready();
+    undo.resolve();
+    await reverting;
+    assert.equal(exportableDuringUndo, false);
+    assert.equal(attempted, 1);
+    assert.deepEqual(rows, [other, ...receipts.map(({ before }) => before)]);
+    assert.equal(guard.ready(), true);
+  }
+});
+
+test("a queued undo is retryable after a failed edit and never runs twice", async () => {
+  const guard = createPayrollWriteGuard();
+  const edit = Promise.withResolvers<void>();
+  const saving = guard.commit(() => edit.promise);
+  let attempts = 0;
+  const undo = () => guard.commit(async () => ++attempts, "undo");
+  const queued = undo();
+  await assert.rejects(undo(), /正在保存/);
+  await assert.rejects(guard.commit(async () => "another edit"), /正在保存/);
+  edit.reject(new Error("409"));
+  await assert.rejects(saving, /409/);
+  await assert.rejects(queued, { name: "PayrollUndoDeferredError" });
+  assert.equal(attempts, 0);
+  assert.equal(guard.ready(), false);
+  assert.equal(await undo(), 1);
+  assert.equal(guard.ready(), true);
 });
 
 test("payroll writes block export while saving and after conflict until a successful retry", async () => {

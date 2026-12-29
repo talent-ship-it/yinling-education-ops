@@ -1,21 +1,33 @@
 import { structurallyEqual } from "./concurrent-payload-merge";
 import { fetchJsonWithTimeout, type SharedStateFetch } from "./shared-state-recovery";
 
-/** All payroll edits, locks and undos share one explicit save queue. */
+export class PayrollUndoDeferredError extends Error {
+  readonly name = "PayrollUndoDeferredError";
+}
+
+/** Only an undo can wait behind a write. Its callback must check the latest lock receipts. */
 export function createPayrollWriteGuard() {
-  let state: "ready" | "saving" | "failed" = "ready";
+  let pending: Promise<unknown> | undefined;
+  let undoPending = false;
+  let failed = false;
   return {
-    ready: () => state === "ready",
-    async commit<T>(save: () => Promise<T>) {
-      if (state === "saving") throw new Error("薪资正在保存，请稍后重试。");
-      state = "saving";
+    ready: () => !pending && !failed,
+    async commit<T>(save: () => Promise<T>, intent: "write" | "undo" = "write") {
+      if (pending && (intent !== "undo" || undoPending)) throw new Error("薪资正在保存，请稍后重试。");
+      const request = (pending ?? Promise.resolve()).then(save, () => {
+        throw new PayrollUndoDeferredError("上一笔薪资保存未确认，锁定尚未撤销。请核对后重试。");
+      });
+      pending = request;
+      undoPending = intent === "undo";
       try {
-        const receipt = await save();
-        state = "ready";
+        const receipt = await request;
+        failed = false;
         return receipt;
       } catch (error) {
-        state = "failed";
+        failed = true;
         throw error;
+      } finally {
+        if (pending === request) pending = undefined;
       }
     },
   };
