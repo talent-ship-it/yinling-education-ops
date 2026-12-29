@@ -1,11 +1,12 @@
+import { currentBranchReview, payrollBranchDrafts, type PayrollBranchReview } from "./payroll-branch-review";
 import type { PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { completeHoursSheets, completeHoursStylesXml } from "@/lib/payroll-complete-template";
 import { createStoredOpenXmlZip, type OpenXmlPart } from "@/lib/openxml-xlsx";
-import { jiaowubaoCompletedLessonBranchDisplay } from "@/lib/jiaowubao-completed-lesson-branch";
+import { isJiaowubaoCompletedLessonUnknownBranchId, jiaowubaoCompletedLessonBranchDisplay } from "@/lib/jiaowubao-completed-lesson-branch";
 import type { JiaowubaoHourIssue } from "@/lib/jiaowubao-hour-evidence";
 import { snapshotJiaowubaoHour, snapshotJiaowubaoOptionalHour } from "@/lib/jiaowubao-hour-evidence";
-import { jiaowubaoCompletedLessonTeacherIdentityKey } from "@/lib/jiaowubao-completed-lesson-reconciliation";
+import { jiaowubaoCompletedLessonTeacherIdentityKey, type JiaowubaoCourseIds } from "@/lib/jiaowubao-completed-lesson-reconciliation";
 import { isJiaowubaoSharedTrialAccountLabel } from "@/lib/trial-operations";
 
 export const PAYROLL_XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -33,6 +34,7 @@ export type PayrollExportTeacherLink = Readonly<{
   teacherId: string | null;
   teacherName: string | null;
   teacherMatch: string;
+  blockedTeacherIds?: readonly string[];
 }>;
 
 export type PayrollExportRow = Readonly<{
@@ -45,6 +47,7 @@ export type PayrollExportRow = Readonly<{
   currency: "CNY" | "AUD" | "NZD";
   hourlyRate?: number;
   hourAdjustment?: PayrollHourAdjustment;
+  branchReview?: PayrollBranchReview;
   bankBsb?: string;
   status: string;
   payrollHours: number;
@@ -60,7 +63,7 @@ export type PayrollExportRow = Readonly<{
   lines: readonly PayrollExportLine[];
 }>;
 
-export type PayrollExportLessonEvidence = Readonly<{
+export type PayrollExportLessonEvidence = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   branchId: string;
   calendarId: string;
@@ -82,7 +85,7 @@ export type PayrollExportLessonEvidence = Readonly<{
   teachers: readonly PayrollExportTeacherLink[];
 }>;
 
-export type PayrollExportScheduleEvidence = Readonly<{
+export type PayrollExportScheduleEvidence = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   calendarId: string;
   lessonDate: string;
@@ -504,8 +507,35 @@ function assertWorkbook(input: PayrollWorkbookExport) {
     for (const teacherKey of expectedSourceKeysByTeacher.keys()) {
       if (!teacherKeys.has(teacherKey)) fail("老师课次映射缺少对应薪资行。");
     }
+    if (!input.exportMode || input.exportMode === "salary_month") assertBranchPayments(input, input.evidence);
   }
   return { year: Number(match[1]), month: Number(match[2]) };
+}
+
+function reviewedBranchLock(row: PayrollExportRow, month: string, evidence: PayrollExportEvidence) {
+  return row.status === "已锁定" && row.lockedBy?.trim() && row.lockedAt && row.month === month
+    && currentBranchReview(row.branchReview, {
+      teacherId: row.teacherId, month, sourceRevision: evidence.revision, sourceProjectionRevision: evidence.projectionRevision,
+    });
+}
+
+function branchEvidenceMatches(row: PayrollExportRow, keys: ReadonlySet<string>, sourceHours: number) {
+  return sourceHours === row.sourceHours && keys.size === row.lines.length
+    && row.lines.every((line) => keys.has(line.sourceKey ?? ""));
+}
+
+function assertBranchPayments(input: PayrollWorkbookExport, evidence: PayrollExportEvidence) {
+  const branches = payrollBranchDrafts(evidence.lessons, evidence.schedules);
+  const historical = new Set(evidence.lessons.filter((lesson) => isJiaowubaoCompletedLessonUnknownBranchId(lesson.branchId))
+    .map((lesson) => lesson.sourceKey));
+  const payments = input.rows.filter((row) => row.paymentMode === "payable" && (
+    branches.has(row.teacherId ?? "") || row.lines.some((line) => historical.has(line.sourceKey ?? ""))
+  ));
+  for (const row of payments) {
+    const draft = branches.get(row.teacherId ?? "");
+    if (!draft?.candidates || draft.excluded || !reviewedBranchLock(row, input.month, evidence)
+      || !branchEvidenceMatches(row, draft.keys, draft.sourceHours)) fail("分校尚未核实或课时不完整，不能导出工资。");
+  }
 }
 
 const TEMPLATE_MAIN_WIDTHS = [7.4375, 32.9375, 26.9375, 21.8125, 27.125, 32.25, 22.3125, 23.375, 31.3125, 40.5625, 34.625, 41.375, 112.5625];

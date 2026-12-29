@@ -5,6 +5,7 @@ const { assertJiaowubaoPayrollAuthority, assertJiaowubaoPayrollProjectedSummary 
 const { projectJiaowubaoCompletedLessonRecord } = await import("../lib/jiaowubao-completed-lessons.ts");
 const { projectJiaowubaoCompletedScheduleRecord } = await import("../lib/jiaowubao-completed-schedule.ts");
 const { projectJiaowubaoCompletedLessonRecords } = await import("../lib/jiaowubao-completed-lesson-projection.ts");
+const { payrollTeachers } = await import("../lib/payroll-branch-review.ts");
 
 const period = { start: "2026-09-01", end: "2026-09-30" };
 const lesson = {
@@ -49,6 +50,226 @@ function summaryRow(projected) {
 test("the server payroll precheck accepts a complete, reconciled source row", () => {
   const projected = projection();
   assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(summaryRow(projected), projected));
+});
+
+function historicalCandidate() {
+  const source = projection({ branch_id: undefined, time_title: "14:00", hours: 2 }, { time_title: "14:00" });
+  const row = { ...summaryRow(source), month: "2026-09", sourceHours: 1, trialLessons: 0, sourceLessonCount: 1,
+    sourceRevision: `sha256:${"a".repeat(64)}`, sourceProjectionRevision: `sha256:${"b".repeat(64)}`, status: "需核对" };
+  const branchReview = { teacherId: row.teacherId, month: row.month, branch: "North", reviewedBy: "Nixon",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: row.sourceRevision, sourceProjectionRevision: row.sourceProjectionRevision };
+  return { source, row, branchReview };
+}
+
+test("branch-less candidates allow a draft but require a current branch review to lock", () => {
+  const { source, row, branchReview } = historicalCandidate();
+  assert.equal(source.teachers[0].sourceHours, null);
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, source));
+  for (const status of ["可审核", "已锁定"]) {
+    for (const change of [undefined, { branch: " " }, { branch: "~" }, { teacherId: "T2" }, { month: "2026-08" },
+      { sourceRevision: "stale" }, { sourceProjectionRevision: "stale" }, { reviewedBy: "" }]) {
+      assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status,
+        branchReview: change && { ...branchReview, ...change } }, source), /source_unverified/);
+    }
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status, branchReview }, source));
+  }
+});
+
+test("matching titles cannot override a conflicting course or team ID in a historical draft", () => {
+  const { row, branchReview } = historicalCandidate();
+  const locked = { ...row, status: "已锁定", branchReview };
+  const base = { time_title: "14:00", team_title: "One" };
+  for (const field of ["course_id", "team_id"]) {
+    const learner = { ...base, branch_id: undefined, hours: 2, [field]: 10 };
+    const conflict = projection(learner, { ...base, [field]: 20 });
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, conflict), /source_unverified/);
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(row, conflict), /source_unverified/);
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, projection(learner, { ...base, [field]: 10 })));
+  }
+});
+
+test("conflicting participant times exclude a known-branch group and block a mixed month's lock", () => {
+  const { row, source, branchReview } = historicalCandidate();
+  const one = projection({ cal_id: 901, time_title: "14:00" }, { cal_id: 901 });
+  const two = projection({ cal_id: 901, mem_id: 702, mem_title: "Student Two", time_title: "15:00" }, { cal_id: 901 });
+  const mixed = { ...source, items: [...source.items, ...one.items, ...two.items],
+    scheduleEvents: [...source.scheduleEvents, ...one.scheduleEvents] };
+  const overpaid = { ...row, sourceHours: 2, sourceLessonCount: 2, status: "已锁定", branchReview,
+    lines: [...row.lines, ...summaryRow(one).lines, ...summaryRow(two).lines] };
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(overpaid, mixed), /source_unverified/);
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, mixed));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status: "已锁定", branchReview }, mixed));
+});
+
+test("a conflicting name still blocks the teacher linked by the same source ID, in either order", () => {
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" });
+  const { row, branchReview } = historicalCandidate();
+  const first = { time_title: "14:00", branch_id: null, hours: 2 };
+  const conflict = { time_title: "15:00", cal_id: 901, teacher_title: "Tutor Two" };
+  for (const branch_id of [null, 1]) {
+    for (const events of [[first, { ...conflict, branch_id }], [{ ...conflict, branch_id }, first]]) {
+      const mixed = projectJiaowubaoCompletedLessonRecords({
+        records: events.map((event) => projectJiaowubaoCompletedLessonRecord({ ...lesson, ...event }, period)),
+        scheduleRecords: events.map((event) => projectJiaowubaoCompletedScheduleRecord({ ...schedule, ...event }, period)),
+        stateRows: rows,
+      });
+      const disputed = mixed.items.find((item) => item.calendarId === "901").teachers[0];
+      assert.equal(disputed.teacherMatch, "ambiguous");
+      assert.equal(disputed.teacherId, null);
+      assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, mixed));
+      for (const status of ["可审核", "已锁定"]) {
+        assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status, branchReview }, mixed), /source_unverified/);
+      }
+    }
+  }
+});
+
+test("a source ID conflict blocks a teacher whose valid lesson only has a name", () => {
+  const { row, branchReview } = historicalCandidate();
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" });
+  const first = { teacher_id: undefined, time_title: "14:00" };
+  const valid = projection({ ...first, branch_id: undefined, hours: 2 }, first, rows);
+  const locked = { ...row, status: "已锁定", branchReview };
+  assert.equal(valid.items[0].teachers[0].teacherMatch, "unique_name");
+  assert.equal(valid.items[0].teachers[0].sourceTeacherId, null);
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, valid));
+  for (const branch_id of [null, 1]) {
+    const conflict = { cal_id: 901, time_title: "15:00", teacher_title: "Tutor Two" };
+    const disputed = projection({ ...conflict, branch_id }, conflict, rows);
+    const mixed = { ...valid, items: [...valid.items, ...disputed.items],
+      scheduleEvents: [...valid.scheduleEvents, ...disputed.scheduleEvents] };
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, mixed));
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, mixed), /source_unverified/);
+    for (const item of [disputed.items[0], disputed.scheduleEvents[0]]) {
+      assert.equal(item.teachers[0].teacherId, null);
+      assert.equal(item.teachers[0].teacherMatch, "ambiguous");
+      assert.deepEqual(item.teachers[0].blockedTeacherIds, ["T1"]);
+    }
+  }
+});
+
+test("a disputed directory ID blocks the month even when every branch is known", () => {
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" });
+  const valid = projection({ teacher_id: null }, { teacher_id: null }, rows);
+  const conflict = { cal_id: 901, teacher_title: "Tutor Two" };
+  const disputed = projection(conflict, conflict, rows);
+  const locked = { ...summaryRow(valid), status: "已锁定" };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, valid));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, {
+    ...valid, items: [...valid.items, ...disputed.items], scheduleEvents: [...valid.scheduleEvents, ...disputed.scheduleEvents],
+  }), /source_unverified/);
+});
+
+function sharedRoleMonth(slot, firstBranch, sharedBranch = 1, extra = {}) {
+  const rows = structuredClone(stateRows);
+  rows[1].payload.push({ id: "T2", name: "Tutor Two", jwbSourceRow: "81" },
+    { id: "T3", name: "Tutor Three", jwbSourceRow: "82" });
+  const shared = { cal_id: 901, branch_id: sharedBranch, time_title: "15:00",
+    teacher_id: 80, teacher_title: "Tutor Two", teacher_hour: 3 };
+  if (slot === "teacher") Object.assign(shared, { teacher_s: 80, teacher_s_title: "Tutor Two", teacher_s_hour: 3 });
+  const events = [
+    { teacher_id: null, branch_id: 1, time_title: "13:00" },
+    { cal_id: 902, branch_id: firstBranch, time_title: "14:00", teacher_id: 82, teacher_title: "Tutor Three" },
+    { ...shared, [slot === "teacher" ? "teacher_id" : slot]: 82, [`${slot}_title`]: "Tutor Three", [`${slot}_hour`]: 0.5, ...extra },
+  ];
+  const source = projectJiaowubaoCompletedLessonRecords({
+    records: events.map((event) => projectJiaowubaoCompletedLessonRecord({ ...lesson, ...event }, period)),
+    scheduleRecords: events.map((event) => projectJiaowubaoCompletedScheduleRecord({ ...schedule, ...event }, period)),
+    stateRows: rows,
+  });
+  const { row, branchReview } = historicalCandidate();
+  const locked = { ...row, teacherId: "T3", status: "已锁定", sourceHours: 1.5, sourceLessonCount: 2,
+    lines: source.items.slice(1).map((item) => ({ ...row.lines[0], sourceKey: item.sourceKey, hours: item.hours })),
+    ...(firstBranch == null ? { branchReview: { ...branchReview, teacherId: "T3" } } : {}) };
+  return { source, locked };
+}
+
+for (const slot of ["teacher_s", "teacher_t", "teacher"]) {
+  for (const branch of [1, null]) {
+    test(`a directory conflict does not block ${slot} in a known-branch lesson, other branch ${branch}`, () => {
+      const { source, locked } = sharedRoleMonth(slot, branch);
+      const owner = { ...summaryRow(projection()), status: "已锁定" };
+      assert.equal(owner.lines[0].sourceKey, source.items[0].sourceKey);
+      assert.throws(() => assertJiaowubaoPayrollProjectedSummary(owner, source), /source_unverified/);
+      assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, source));
+      for (const change of [{ sourceHours: 4 }, { lines: locked.lines.slice(0, 1) }, { sourceLessonCount: 1 }]) {
+        assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, ...change }, source), /source_unverified/);
+      }
+      if (branch == null) assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, branchReview: undefined }, source), /source_unverified/);
+    });
+  }
+}
+
+const duplicateRole = { teacher_t: 83, teacher_t_title: "Tutor Three", teacher_t_hour: 0.75 };
+
+test("two roles resolving to one teacher cannot be locked as a combined or partial known-branch month", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", 1, 1, duplicateRole);
+  const roles = source.scheduleEvents[2].teachers.slice(1);
+  assert.deepEqual(roles.map((t) => [t.teacherId, t.teacherMatch]), [["T3", "source_id"], ["T3", "unique_name"]]);
+  const raw = source.teachers.find((teacher) => teacher.teacherId === "T3");
+  const combined = { ...locked, sourceHours: raw.sourceHours, sourceLessonCount: raw.sourceLessonCount };
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(combined, source), /source_unverified/);
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, sourceHours: 1, sourceLessonCount: 1,
+    lines: locked.lines.slice(0, 1) }, source), /source_unverified/);
+  assert.equal(payrollTeachers(source).find((t) => t.teacherId === "T3").unresolvedLessonCount, 1);
+});
+
+test("a repeated teacher stays pending without blocking a separate verified primary", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", 1, 1, { ...duplicateRole, teacher_id: 81 });
+  const primary = { ...locked, teacherId: "T2", sourceHours: 3, sourceLessonCount: 1, lines: locked.lines.slice(1) };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(primary, source));
+  assert.equal(payrollTeachers(source).find((t) => t.teacherId === "T3").unresolvedLessonCount, 1);
+});
+
+test("a repeated teacher role cannot be cleared by a branch review on another lesson", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", null, 1, duplicateRole);
+  const clean = { ...locked, sourceHours: 1, sourceLessonCount: 1, lines: locked.lines.slice(0, 1) };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...clean, status: "需核对" }, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(clean, source), /source_unverified/);
+});
+
+test("an independent role still requires matching evidence and its own valid hours", () => {
+  const { source, locked } = sharedRoleMonth("teacher_s", null);
+  const [first, second, shared] = source.scheduleEvents;
+  const [primary, assistant] = shared.teachers;
+  for (const change of [{ timeTitle: "18:00" }, { teachers: [primary] }, { teachers: [primary, { ...assistant, teacherId: "T2" }] },
+    { teachers: [primary, { ...assistant, sourceTeacherHours: null }] }, { teachers: [primary, { ...assistant, teacherMatch: "ambiguous" }] }]) {
+    const altered = { ...source, scheduleEvents: [first, second, { ...shared, ...change }] };
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(locked, altered), /source_unverified/);
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, sourceHours: 1, sourceLessonCount: 1,
+      lines: locked.lines.slice(0, 1) }, altered), /source_unverified/);
+  }
+  const missing = sharedRoleMonth("teacher_s", null, null);
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary(missing.locked, missing.source), /source_unverified/);
+});
+
+test("reviewing a branch cannot override a different teacher, ambiguous schedule or changed hours", () => {
+  const { source, row, branchReview } = historicalCandidate();
+  const confirmed = { ...row, status: "已锁定", branchReview };
+  for (const changed of [{ sourceHours: 2 }, { lines: [] }, { sourceLessonCount: 2 }, { trialLessons: 1 }]) {
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...confirmed, ...changed }, source));
+  }
+  const schedule = source.scheduleEvents[0];
+  for (const scheduleEvents of [[], [schedule, schedule], [{ ...schedule, timeTitle: null }],
+    [{ ...schedule, teamTitle: "other" }], [{ ...schedule, teachers: [] }],
+    [{ ...schedule, teachers: [{ ...schedule.teachers[0], teacherId: "T2" }] }]]) {
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(confirmed, { ...source, scheduleEvents }));
+  }
+});
+
+test("a separate unnamed learner stays out of the same teacher's draft and blocks monthly approval", () => {
+  const first = projection({ branch_id: null, time_title: "14:00" }, { time_title: "14:00" });
+  const second = projection({ branch_id: null, time_title: "15:00", cal_id: 901 }, { time_title: "15:00", cal_id: 901 });
+  const source = { ...first, items: [...first.items, { ...second.items[0], displayStudentName: null }],
+    scheduleEvents: [...first.scheduleEvents, ...second.scheduleEvents] };
+  const { row, branchReview } = historicalCandidate();
+  row.lines = summaryRow(first).lines;
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, sourceHours: 2 }, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status: "已锁定", branchReview }, source));
 });
 
 test("server projection rejects replacing raw hours and offsetting the change with an adjustment", () => {

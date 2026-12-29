@@ -269,8 +269,19 @@ function storedParts(bytes: Uint8Array) {
   return parts;
 }
 
+test("legacy salary export rejects a payable historical row and preserves the raw branch on review", () => {
+  const sample = sampleWorkbook();
+  assert.throws(() => buildPayrollXlsx(sample), /分校/);
+  const rows = sample.rows.map((row) => ({ ...row, paymentMode: "review_only" as const }));
+  const [main, , review, lessons] = readXlsx(buildPayrollXlsx({ ...sample, rows })).worksheets;
+  assert.equal(cell(lessons!, "B3"), "未知（历史来源未提供）");
+  assert.equal(cell(main!, "H4"), "待核对");
+  for (const reference of ["I2", "J2", "K2", "L2", "M2", "N2"]) assert.equal(cell(review!, reference), null);
+});
+
 test("builds a deterministic real XLSX with approved A:H layout and six evidence sheets", () => {
-  const input = sampleWorkbook();
+  const input: PayrollWorkbookExport = JSON.parse(JSON.stringify(sampleWorkbook())
+    .replaceAll("lesson:~:", "lesson:branch-1:").replace('"branchId":"~"', '"branchId":"branch-1"'));
   const bytes = buildPayrollXlsx(input);
   assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x50, 0x4b, 0x03, 0x04]);
   assert.deepEqual(bytes, buildPayrollXlsx(input));
@@ -308,7 +319,7 @@ test("builds a deterministic real XLSX with approved A:H layout and six evidence
   for (const reference of ["I3", "J3", "K3", "L3", "M3", "N3"]) assert.equal(cell(review!, reference), null);
   assert.equal(cell(lessons!, "G4"), "试听学员B");
   assert.equal(cell(lessons!, "H4"), "=HYPERLINK(\"https://example.invalid\")");
-  assert.equal(cell(lessons!, "B3"), "未知（历史来源未提供）");
+  assert.equal(cell(lessons!, "B3"), "branch-1");
   assert.equal(schedules!.rows.length, 4, "one schedule event expands to all three teacher roles");
   assert.equal(cell(schedules!, "G4"), "third");
   assert.equal(

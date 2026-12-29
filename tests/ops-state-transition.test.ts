@@ -1209,6 +1209,18 @@ test("completed Jiaowubao student evidence never multiplies a teacher payroll to
   const original = {
     ...completedEvidence, sourceRevision: `sha256:${"a".repeat(64)}`, sourceProjectionRevision: `sha256:${"b".repeat(64)}`,
   };
+  const branchReview = { teacherId: original.teacherId, month: original.month, branch: "North", reviewedBy: "Nixon",
+    reviewedAt: "2026-08-12T12:00:00.000Z", sourceRevision: original.sourceRevision, sourceProjectionRevision: original.sourceProjectionRevision };
+  const verified = { ...original, branchReview, status: "可审核" };
+  transition("payroll", withTeacher(original), withTeacher(verified));
+  assert.throws(() => transition("payroll", withTeacher(original), withTeacher(verified), fixtureRows(), true), rejected);
+  for (const change of [{ reviewedBy: "other" }, { teacherId: "T-1" }, { branch: "~" }, { sourceRevision: "old" }]) {
+    assert.throws(() => transition("payroll", withTeacher(original),
+      withTeacher({ ...verified, branchReview: { ...branchReview, ...change } })), rejected);
+  }
+  assert.throws(() => transition("payroll", withTeacher(verified),
+    withTeacher({ ...verified, sourceProjectionRevision: `sha256:${"e".repeat(64)}` })), rejected);
+  assert.throws(() => transition("payroll", withTeacher(original), withTeacher({ ...locked, branchReview })), rejected);
   const changedLines = original.lines.map((line, index) => index ? line : { ...line, hours: 2 });
   const offsetHours = { lessons: 2, sourceHours: 3, teacherTotalHours: 3, hourAdjustment: { hours: -1, reason: "核对" } };
   for (const change of [

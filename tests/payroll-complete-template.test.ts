@@ -287,6 +287,96 @@ test("salary month uses teacher role hours once, includes the correction, and pr
   assert.doesNotMatch(JSON.stringify(hoursOnly), /PRIVATE|补课确认|43\.75/u);
 });
 
+test("salary month requires branch verification for historical evidence even on a locked row", async () => {
+  const input = salaryInput();
+  const evidence = { ...input.evidence!, lessons: input.evidence!.lessons.map((row) => ({ ...row, branchId: "~" })) };
+  const row = input.rows[0];
+  const branchReview = { teacherId: row.teacherId!, month: input.month, branch: "North", reviewedBy: "admin",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: evidence.revision!, sourceProjectionRevision: evidence.projectionRevision! };
+  const verified = { ...row, branchReview };
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence }), /分校/);
+  for (const change of [{ month: "2026-10" }, { teacherId: "teacher-2" }, { sourceProjectionRevision: "stale" }]) {
+    assert.throws(() => buildPayrollXlsx({ ...input, evidence, rows: [{ ...row, branchReview: { ...branchReview, ...change } }] }), /分校/);
+  }
+  const pending = await sheets({ ...input, evidence, rows: [{ ...row, status: "需核对", paymentMode: "review_only" }] });
+  assert.doesNotMatch(JSON.stringify(pending), /PRIVATE|补课确认|43\.75/u);
+  const result = await sheets({ ...input, evidence, rows: [verified] });
+  assert.deepEqual(result[0].rows.find((r) => r[1] === "Teacher One")!.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
+  assert.match(JSON.stringify(result[0]), /North/u);
+  assert.doesNotMatch(JSON.stringify(result[0]), /分校来源缺失/u);
+  assert.match(JSON.stringify(result[2]), /分校来源缺失/u);
+  const hoursOnly = await sheets({ ...input, evidence, rows: [verified], exportMode: "hours_complete" });
+  assert.doesNotMatch(JSON.stringify(hoursOnly), /North|PRIVATE|补课确认|43\.75/u);
+});
+
+test("a disputed role blocks a reviewed salary by its source ID without reassigning its hours", async () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const disputed = { ...teacher, teacherId: null, teacherName: null, teacherMatch: "ambiguous", sourceTeacherName: "Other" };
+  const mixed = workbook({ ...base, lessons: [
+    ...base.lessons.map((item) => ({ ...item, branchId: "~" })),
+    { ...base.lessons[0], sourceKey: "lesson-2", calendarId: "cal-2", teachers: [disputed] },
+  ], schedules: [...base.schedules, { ...base.schedules[0], sourceKey: "schedule-2", calendarId: "cal-2",
+    teachers: [{ ...disputed, sourceTeacherHours: 3 }] }] });
+  const branchReview = { teacherId: teacher.teacherId, month: input.month, branch: "North", reviewedBy: "admin",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: base.revision!, sourceProjectionRevision: base.projectionRevision! };
+  const salary = { ...mixed, exportMode: "salary_month" as const };
+  assert.throws(() => buildPayrollXlsx({ ...salary, rows: [{ ...input.rows[0], branchReview }, mixed.rows[1]] }), /分校/);
+  const pending = await sheets(salary);
+  assert.doesNotMatch(JSON.stringify(pending), /PRIVATE|补课确认|43\.75/u);
+  assert.match(JSON.stringify(pending), /老师身份待核对/u);
+});
+
+test("a disputed directory ID prevents payment for a name-only match", () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const valid = { ...teacher, teacherMatch: "unique_name", sourceTeacherId: null };
+  const disputed = { ...teacher, teacherMatch: "ambiguous", teacherId: null, teacherName: null,
+    sourceTeacherName: "Other", blockedTeacherIds: [teacher.teacherId] };
+  const mixed = workbook({ ...base, lessons: [
+    ...base.lessons.map((item) => ({ ...item, branchId: "~", teachers: [valid] })),
+    { ...base.lessons[0], sourceKey: "lesson-2", calendarId: "cal-2", teachers: [disputed] },
+  ], schedules: [
+    { ...base.schedules[0], teachers: [{ ...valid, sourceTeacherHours: 1 }] },
+    { ...base.schedules[0], sourceKey: "schedule-2", calendarId: "cal-2", teachers: [{ ...disputed, sourceTeacherHours: 3 }] },
+  ] });
+  const branchReview = { teacherId: teacher.teacherId, month: input.month, branch: "North", reviewedBy: "admin",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: base.revision!, sourceProjectionRevision: base.projectionRevision! };
+  assert.throws(() => buildPayrollXlsx({ ...mixed, exportMode: "salary_month",
+    rows: [{ ...input.rows[0], branchReview }, mixed.rows[1]] }), /分校/);
+});
+
+test("salary pays only the verified assistant in a known-branch lesson with a disputed primary", async () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const assistant = { ...teacher, role: "assistant" as const };
+  const disputed = { ...teacher, sourceTeacherId: "source-2", sourceTeacherName: "Disputed", teacherId: null,
+    teacherName: null, teacherMatch: "ambiguous", blockedTeacherIds: ["teacher-2"] };
+  const mixed = workbook({ ...base, lessons: base.lessons.map((item) => ({ ...item, teachers: [disputed, assistant] })),
+    schedules: [{ ...base.schedules[0], teachers: [{ ...disputed, sourceTeacherHours: 3 }, { ...assistant, sourceTeacherHours: 1 }] }] });
+  const result = await sheets({ ...mixed, exportMode: "salary_month", rows: [mixed.rows[0], input.rows[0]] });
+  const rows = result[0].rows;
+  assert.deepEqual(rows.find((r) => r[1] === "Teacher One")!.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
+  const pending = rows.find((r) => r[1] === "Disputed")!;
+  assert.equal(pending[3], 3);
+  assert.ok([4, 5, 6, 7, 10, 11, 12].every((index) => !pending[index]));
+  assert.match(String(pending[8]), /老师身份待核对/u);
+});
+
+test("salary rejects two roles resolving to one teacher even when their combined hours equal a lock", async () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const assistant = { ...teacher, role: "assistant" as const };
+  const third = { ...teacher, role: "third" as const, sourceTeacherId: "source-3", teacherMatch: "unique_name" };
+  const duplicate = workbook({ ...base, lessons: base.lessons.map((item) => ({ ...item, teachers: [assistant, third] })),
+    schedules: [{ ...base.schedules[0], teachers: [assistant, third].map((role) => ({ ...role, sourceTeacherHours: 0.5 })) }] });
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence: duplicate.evidence }), /不能导出工资/);
+  const pending = await sheets({ ...duplicate, exportMode: "salary_month" });
+  const row = pending[0].rows.find((r) => r[1] === "Teacher One")!;
+  assert.ok([4, 5, 6, 7, 10, 11, 12].every((index) => !row[index]));
+  assert.equal((await sheets(duplicate)).length, 4);
+});
+
 test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
   const input = salaryInput();
   const row = input.rows[0];

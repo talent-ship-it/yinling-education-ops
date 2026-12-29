@@ -25,9 +25,15 @@ export type JiaowubaoCompletedLessonTeacherLink = Readonly<{
   teacherId: string | null;
   teacherName: string | null;
   teacherMatch: JiaowubaoCompletedLessonMatch;
+  blockedTeacherIds?: readonly string[];
 }>;
 
-export type JiaowubaoCompletedLessonStudentEvidence = Readonly<{
+export type JiaowubaoCourseIds = Readonly<{
+  courseId?: string | null;
+  teamId?: string | null;
+}>;
+
+export type JiaowubaoCompletedLessonStudentEvidence = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   branchId: string;
   calendarId: string;
@@ -55,7 +61,7 @@ export type JiaowubaoCompletedScheduleTeacherEvidence = JiaowubaoCompletedLesson
   sourceTeacherHoursIssue?: JiaowubaoHourIssue | null;
 }>;
 
-export type JiaowubaoCompletedScheduleEventEvidence = Readonly<{
+export type JiaowubaoCompletedScheduleEventEvidence = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   calendarId: string;
   lessonDate: string;
@@ -128,13 +134,14 @@ function eventKey(item: Pick<JiaowubaoCompletedLessonStudentEvidence, "branchId"
   return `${item.branchId}\u0000${item.calendarId}`;
 }
 
-function sameNullableText(expected: string | null, values: readonly (string | null)[]) {
-  if (expected === null) return true;
-  return values.every((value) => value === null || value === expected);
-}
-
 type SourceTeacherIdentity = Pick<JiaowubaoCompletedLessonTeacherLink, "role" | "sourceTeacherId" | "sourceTeacherName">;
-type SourceEventDetails = Pick<JiaowubaoCompletedScheduleEventEvidence, "lessonDate" | "timeTitle" | "courseTitle" | "teamTitle"> & { teachers: readonly SourceTeacherIdentity[] };
+const eventFields = ["lessonDate", "timeTitle", "courseId", "courseTitle", "teamId", "teamTitle"] as const;
+type SourceEventDetails = Pick<JiaowubaoCompletedScheduleEventEvidence, typeof eventFields[number]> & { teachers: readonly SourceTeacherIdentity[] };
+
+function conflictingDetails(schedule: SourceEventDetails, members: readonly SourceEventDetails[]) {
+  const evidence = [schedule, ...members];
+  return eventFields.some((field) => new Set(evidence.map((row) => row[field]).filter((value) => value != null)).size > 1);
+}
 
 function sameTeacher(left: SourceTeacherIdentity, right: SourceTeacherIdentity) {
   if (left.role !== right.role) return false;
@@ -162,10 +169,7 @@ export function scheduleMatchesGroup(
   members: readonly SourceEventDetails[],
 ) {
   if (!members.length || hasDuplicateSourceTeacherRoleIdentity(schedule.teachers)) return false;
-  if (!sameNullableText(schedule.lessonDate, members.map((member) => member.lessonDate))) return false;
-  if (!sameNullableText(schedule.timeTitle, members.map((member) => member.timeTitle))) return false;
-  if (!sameNullableText(schedule.courseTitle, members.map((member) => member.courseTitle))) return false;
-  if (!sameNullableText(schedule.teamTitle, members.map((member) => member.teamTitle))) return false;
+  if (conflictingDetails(schedule, members)) return false;
   for (const member of members) {
     // A source must agree in both directions. Checking only lesson roles
     // would let an extra assistant/third schedule credit escape reconciliation
@@ -177,6 +181,13 @@ export function scheduleMatchesGroup(
     }
   }
   return true;
+}
+
+export function matchesBranchCandidate(schedule: SourceEventDetails, members: readonly SourceEventDetails[]) {
+  return Boolean(schedule.timeTitle && (schedule.courseTitle || schedule.teamTitle) && schedule.teachers.length)
+    && members.every((member) => member.lessonDate === schedule.lessonDate && member.timeTitle === schedule.timeTitle
+      && member.courseTitle === schedule.courseTitle && member.teamTitle === schedule.teamTitle)
+    && scheduleMatchesGroup(schedule, members);
 }
 
 function allSameTrial(members: readonly JiaowubaoCompletedLessonStudentEvidence[]) {

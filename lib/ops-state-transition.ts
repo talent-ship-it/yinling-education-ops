@@ -1,3 +1,4 @@
+import { currentBranchReview } from "./payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, validHourAdjustment } from "./payroll-settlement";
 import { isLessonDuration } from "./lesson-duration";
 import { meetingIdForOccurrenceValue } from "./bbb-analytics";
@@ -1375,7 +1376,7 @@ function assertPayrollLockTransition(current: RecordValue | undefined, next: Rec
   }
 }
 
-function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, rows: readonly OpsStateRow[]) {
+function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, rows: readonly OpsStateRow[], context: OpsAccessContext) {
   const current = payrollRecords(currentPayload);
   const next = payrollRecords(nextPayload);
   const currentLedger = current.filter(isPayrollLedger);
@@ -1413,6 +1414,14 @@ function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, 
       const existing = currentGroup[index];
       if (existing && same(existing, summary)) continue;
       assertPayrollSummary(summary);
+      if (summary.branchReview !== undefined) {
+        if (summary.source !== "jiaowubao-completed-lessons" || !currentBranchReview(summary.branchReview, summary)) {
+          invalid("分校核实记录与本月薪资来源不一致。");
+        }
+        if (!context.fullAdmin || (!same(existing?.branchReview, summary.branchReview) && summary.branchReview.reviewedBy !== context.actor)) {
+          forbidden("分校必须由当前管理员核实。");
+        }
+      }
       assertPayrollEvidenceTransition(existing, summary);
       assertPayrollLockTransition(existing, summary);
       const nextTeacherId = requiredText(summary.teacherId, "payroll.teacherId");
@@ -1471,7 +1480,7 @@ export function assertOpsStateTransition(input: {
       assertLpItemsTransition(input.currentPayload, input.nextPayload);
       return;
     case "payroll":
-      assertPayrollTransition(input.currentPayload, input.nextPayload, input.rows);
+      assertPayrollTransition(input.currentPayload, input.nextPayload, input.rows, input.context);
       return;
     case "files":
       assertStudentFilesTransition(input.currentPayload, input.nextPayload);

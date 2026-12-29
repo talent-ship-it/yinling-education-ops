@@ -123,23 +123,20 @@ function indexLessons(lessons: readonly Lesson[], month: string) {
   return result;
 }
 
-function contradictoryLearners(lessons: readonly Lesson[]) {
-  return (["lessonDate", "timeTitle", "courseTitle", "teamTitle"] as const).some((field) =>
-    new Set(lessons.map((lesson) => lesson[field]).filter((value) => value !== null)).size > 1);
-}
-
 function associationIssue(schedule: PayrollExportScheduleEvidence, lessons: readonly Lesson[], duplicateCalendar: boolean) {
   if (!lessons.length) return "缺少学生消课记录，关联待核对";
   if (duplicateCalendar || new Set(lessons.map((lesson) => lesson.branchId)).size !== 1) return "课节编号或分校关联冲突待核对";
-  if (contradictoryLearners(lessons) || !scheduleMatchesGroup(schedule, lessons)) return "双源课节资料冲突待核对";
+  if (!scheduleMatchesGroup(schedule, lessons)) return "双源课节资料冲突待核对";
   return null;
 }
+
+export const missingBranchIssue = "分校来源缺失，学生关联为候选，待核对";
 
 function scheduleRecords(schedule: PayrollExportScheduleEvidence, lessons: readonly Lesson[], duplicateCalendar: boolean) {
   const conflict = associationIssue(schedule, lessons, duplicateCalendar);
   const members = conflict ? [] : lessons;
   const historical = members.some((lesson) => isJiaowubaoCompletedLessonUnknownBranchId(lesson.branchId));
-  const issue = conflict ?? (historical ? "分校来源缺失，学生关联为候选，待核对" : undefined);
+  const issue = conflict ?? (historical ? missingBranchIssue : undefined);
   return (schedule.teachers.length ? schedule.teachers : [null]).map((role) => {
     const record = roleRecord(schedule, role, members, "教务宝开放 API 双源", issue);
     if (conflict) return { ...record, studentKey: "unallocated", studentName: "未分配老师课时（关联待核对）" };
