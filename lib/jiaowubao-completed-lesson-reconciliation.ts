@@ -179,6 +179,13 @@ export function scheduleMatchesGroup(
   return true;
 }
 
+export function matchesBranchCandidate(schedule: SourceEventDetails, members: readonly SourceEventDetails[]) {
+  return Boolean(schedule.timeTitle && (schedule.courseTitle || schedule.teamTitle) && schedule.teachers.length)
+    && members.every((member) => member.lessonDate === schedule.lessonDate && member.timeTitle === schedule.timeTitle
+      && member.courseTitle === schedule.courseTitle && member.teamTitle === schedule.teamTitle)
+    && scheduleMatchesGroup(schedule, members);
+}
+
 function allSameTrial(members: readonly JiaowubaoCompletedLessonStudentEvidence[]) {
   if (!members.length) return null;
   return members.every((member) => member.isTrial === members[0]!.isTrial)

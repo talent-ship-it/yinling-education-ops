@@ -1,7 +1,7 @@
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollExportRow, PayrollWorkbookExport } from "@/lib/payroll-export";
-import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
+import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
 
 type Value = string | number | null;
 type Cell = Readonly<{ value: Value; style: number; formula?: string }>;
@@ -16,7 +16,8 @@ function count(records: readonly CompleteHourRecord[]) {
   const credits = records.filter((record) => record.credit);
   return new Set(credits.map((record) => record.eventKey)).size;
 }
-const issues = (records: readonly CompleteHourRecord[]) => [...new Set(records.flatMap((record) => record.issues))].join("；");
+const issues = (records: readonly CompleteHourRecord[], branchReviewed = false) => [...new Set(records.flatMap((record) => record.issues))]
+  .filter((issue) => !branchReviewed || issue !== missingBranchIssue).join("；");
 const header = (labels: string[], style = 1) => labels.map((label) => cell(label, style));
 
 function fitRows(rows: Cell[][], widths: number[], minimum = 22) {
@@ -110,7 +111,7 @@ function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord
     byTeacher.delete(records[0].teacherKey);
     const pay = checkedSalary(row, records);
     const students = completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial]))
-      .map((group) => ({ name: group[0].studentName, hours: total(group), note: issues(group) }))
+      .map((group) => ({ name: group[0].studentName, hours: total(group), note: issues(group, Boolean(pay?.branchReview)) }))
       .filter((student) => student.hours !== 0);
     return { name: pay?.teacherName ?? records[0].teacherName, students, pay };
   }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
@@ -143,7 +144,7 @@ function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPa
     const sub = Number((detail.hours * pay.hourlyRate).toFixed(6));
     const line = [cell(detail.name, color + 1), cell(detail.hours, 21), cell(pay.hourlyRate, 20),
       calculated(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>0),D${n}*E${n},"${missing}")`, sub)];
-    const note = cell(detail.note || null, 14);
+    const note = cell([head && pay.branchReview ? `已核实分校 · ${pay.branchReview.branch}` : "", detail.note].filter(Boolean).join(" · ") || null, 14);
     if (!head) {
       rows.push([cell(null), cell(null), ...line, cell(null), cell(null), note]);
       continue;

@@ -287,6 +287,28 @@ test("salary month uses teacher role hours once, includes the correction, and pr
   assert.doesNotMatch(JSON.stringify(hoursOnly), /PRIVATE|补课确认|43\.75/u);
 });
 
+test("salary month requires branch verification for historical evidence even on a locked row", async () => {
+  const input = salaryInput();
+  const evidence = { ...input.evidence!, lessons: input.evidence!.lessons.map((row) => ({ ...row, branchId: "~" })) };
+  const row = input.rows[0];
+  const branchReview = { teacherId: row.teacherId!, month: input.month, branch: "North", reviewedBy: "admin",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: evidence.revision!, sourceProjectionRevision: evidence.projectionRevision! };
+  const verified = { ...row, branchReview };
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence }), /分校/);
+  for (const change of [{ month: "2026-10" }, { teacherId: "teacher-2" }, { sourceProjectionRevision: "stale" }]) {
+    assert.throws(() => buildPayrollXlsx({ ...input, evidence, rows: [{ ...row, branchReview: { ...branchReview, ...change } }] }), /分校/);
+  }
+  const pending = await sheets({ ...input, evidence, rows: [{ ...row, status: "需核对", paymentMode: "review_only" }] });
+  assert.doesNotMatch(JSON.stringify(pending), /PRIVATE|补课确认|43\.75/u);
+  const result = await sheets({ ...input, evidence, rows: [verified] });
+  assert.deepEqual(result[0].rows.find((r) => r[1] === "Teacher One")!.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
+  assert.match(JSON.stringify(result[0]), /North/u);
+  assert.doesNotMatch(JSON.stringify(result[0]), /分校来源缺失/u);
+  assert.match(JSON.stringify(result[2]), /分校来源缺失/u);
+  const hoursOnly = await sheets({ ...input, evidence, rows: [verified], exportMode: "hours_complete" });
+  assert.doesNotMatch(JSON.stringify(hoursOnly), /North|PRIVATE|补课确认|43\.75/u);
+});
+
 test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
   const input = salaryInput();
   const row = input.rows[0];

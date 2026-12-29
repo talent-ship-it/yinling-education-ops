@@ -1,4 +1,4 @@
-import { scheduleMatchesGroup, type JiaowubaoCompletedScheduleTeacherEvidence } from "./jiaowubao-completed-lesson-reconciliation";
+import { matchesBranchCandidate, scheduleMatchesGroup, type JiaowubaoCompletedScheduleTeacherEvidence } from "./jiaowubao-completed-lesson-reconciliation";
 import type { JiaowubaoCompletedLessonProjection, JiaowubaoCompletedLessonProjectionItem } from "./jiaowubao-completed-lesson-projection";
 import { isJiaowubaoCompletedLessonUnknownBranchId } from "./jiaowubao-completed-lesson-branch";
 import { resolveDemoOperationsName, resolveDemoStaffAlias } from "./demo-users";
@@ -79,17 +79,10 @@ function joinProblem(group: LessonGroup): string | null {
   return null;
 }
 
-function candidateHasDetails(schedule: Schedule) {
-  return Boolean(schedule.timeTitle && (schedule.courseTitle || schedule.teamTitle) && schedule.teachers.length);
-}
-
 function candidateSchedule(group: LessonGroup): Schedule | null {
   if (group.branchCount !== 1 || !isJiaowubaoCompletedLessonUnknownBranchId(group.members[0]!.branchId) || group.schedules.length !== 1) return null;
   const schedule = group.schedules[0]!;
-  if (!candidateHasDetails(schedule)) return null;
-  const complete = group.members.every((member) => member.lessonDate === schedule.lessonDate
-    && member.timeTitle === schedule.timeTitle && member.courseTitle === schedule.courseTitle && member.teamTitle === schedule.teamTitle);
-  return complete && scheduleMatchesGroup(schedule, group.members) ? schedule : null;
+  return matchesBranchCandidate(schedule, group.members) ? schedule : null;
 }
 
 function unverifiedTeachers(members: readonly Member[]): Teacher[] {

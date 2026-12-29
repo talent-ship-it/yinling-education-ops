@@ -51,6 +51,55 @@ test("the server payroll precheck accepts a complete, reconciled source row", ()
   assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(summaryRow(projected), projected));
 });
 
+function historicalCandidate() {
+  const source = projection({ branch_id: undefined, time_title: "14:00", hours: 2 }, { time_title: "14:00" });
+  const row = { ...summaryRow(source), month: "2026-09", sourceHours: 1, trialLessons: 0, sourceLessonCount: 1,
+    sourceRevision: `sha256:${"a".repeat(64)}`, sourceProjectionRevision: `sha256:${"b".repeat(64)}`, status: "需核对" };
+  const branchReview = { teacherId: row.teacherId, month: row.month, branch: "North", reviewedBy: "Nixon",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: row.sourceRevision, sourceProjectionRevision: row.sourceProjectionRevision };
+  return { source, row, branchReview };
+}
+
+test("branch-less candidates allow a draft but require a current branch review to lock", () => {
+  const { source, row, branchReview } = historicalCandidate();
+  assert.equal(source.teachers[0].sourceHours, null);
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, source));
+  for (const status of ["可审核", "已锁定"]) {
+    for (const change of [undefined, { branch: " " }, { branch: "~" }, { teacherId: "T2" }, { month: "2026-08" },
+      { sourceRevision: "stale" }, { sourceProjectionRevision: "stale" }, { reviewedBy: "" }]) {
+      assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status,
+        branchReview: change && { ...branchReview, ...change } }, source), /source_unverified/);
+    }
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status, branchReview }, source));
+  }
+});
+
+test("reviewing a branch cannot override a different teacher, ambiguous schedule or changed hours", () => {
+  const { source, row, branchReview } = historicalCandidate();
+  const confirmed = { ...row, status: "已锁定", branchReview };
+  for (const changed of [{ sourceHours: 2 }, { lines: [] }, { sourceLessonCount: 2 }, { trialLessons: 1 }]) {
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...confirmed, ...changed }, source));
+  }
+  const schedule = source.scheduleEvents[0];
+  for (const scheduleEvents of [[], [schedule, schedule], [{ ...schedule, timeTitle: null }],
+    [{ ...schedule, teamTitle: "other" }], [{ ...schedule, teachers: [] }],
+    [{ ...schedule, teachers: [{ ...schedule.teachers[0], teacherId: "T2" }] }]]) {
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary(confirmed, { ...source, scheduleEvents }));
+  }
+});
+
+test("a separate unnamed learner stays out of the same teacher's draft and blocks monthly approval", () => {
+  const first = projection({ branch_id: null, time_title: "14:00" }, { time_title: "14:00" });
+  const second = projection({ branch_id: null, time_title: "15:00", cal_id: 901 }, { time_title: "15:00", cal_id: 901 });
+  const source = { ...first, items: [...first.items, { ...second.items[0], displayStudentName: null }],
+    scheduleEvents: [...first.scheduleEvents, ...second.scheduleEvents] };
+  const { row, branchReview } = historicalCandidate();
+  row.lines = summaryRow(first).lines;
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(row, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, sourceHours: 2 }, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status: "已锁定", branchReview }, source));
+});
+
 test("server projection rejects replacing raw hours and offsetting the change with an adjustment", () => {
   const projected = projection({ hours: 2 }, { teacher_hour: 2 });
   const original = summaryRow(projected);

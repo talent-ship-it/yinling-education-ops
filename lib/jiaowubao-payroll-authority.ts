@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { branchBlockReason, currentBranchReview, payrollTeachers } from "./payroll-branch-review";
 
 import { readJiaowubaoCompletedLessonSnapshotRecord } from "@/lib/jiaowubao-completed-lessons";
 import { readJiaowubaoCompletedScheduleSnapshotRecord } from "@/lib/jiaowubao-completed-schedule";
@@ -39,12 +40,17 @@ function projectionRevision(rows: readonly OpsStateRow[]) {
 
 function changedSummaries(currentPayload: unknown, nextPayload: unknown) {
   if (!Array.isArray(currentPayload) || !Array.isArray(nextPayload)) fail();
-  const current = new Map(currentPayload.map((value) => {
+  const seen = new Map<unknown, number>();
+  const grouped = new Map<unknown, (JsonRecord | null)[]>();
+  for (const value of currentPayload) {
     const row = record(value);
-    return [row?.id, row] as const;
-  }));
-  return nextPayload.map(record).filter((row): row is JsonRecord => Boolean(row && row.source === "jiaowubao-completed-lessons"
-    && !isDeepStrictEqual(row, current.get(row.id))));
+    grouped.set(row?.id, [...(grouped.get(row?.id) ?? []), row]);
+  }
+  return nextPayload.map(record).filter((row): row is JsonRecord => {
+    const index = seen.get(row?.id) ?? 0;
+    seen.set(row?.id, index + 1);
+    return Boolean(row && row.source === "jiaowubao-completed-lessons" && !isDeepStrictEqual(row, grouped.get(row.id)?.[index]));
+  });
 }
 
 function assertPage(page: JiaowubaoCompletedLessonSnapshotPage, month: string, revision: string, index: number,
@@ -85,15 +91,18 @@ async function readSource(month: string, revision: string, source: "lessons" | "
 export function assertJiaowubaoPayrollProjectedSummary(
   row: JsonRecord,
   projection: ReturnType<typeof projectJiaowubaoCompletedLessonRecords>,
+  teachers = payrollTeachers(projection),
 ) {
-  const summaries = projection.teachers.filter((summary) => summary.teacherId === row.teacherId);
+  const summaries = teachers.filter((summary) => summary.teacherId === row.teacherId);
   if (summaries.length !== 1) fail();
   const summary = summaries[0]!;
   if (summary.teacherMatch === "ambiguous" || !summary.teacherId
     || summary.sourceHours === null || summary.trialSourceHours === null
     || summary.unresolvedLessonCount !== 0 || summary.unresolvedTrialLessonCount !== 0
     || summary.missingStudentDisplayNameCount !== 0) fail();
-  const sourceKeys = projection.teacherEvidenceSourceKeys.get(summary.identityKey);
+  if (row.branchReview !== undefined && (!summary.branchDraft || !currentBranchReview(row.branchReview, row))) fail();
+  if (row.status !== "需核对" && branchBlockReason(summary, row)) fail();
+  const sourceKeys = summary.branchDraft?.keys ?? projection.teacherEvidenceSourceKeys.get(summary.identityKey);
   if (!sourceKeys || !Array.isArray(row.lines) || row.lines.length !== sourceKeys.size) fail();
   const items = new Map(projection.items.map((item) => [item.sourceKey, item]));
   const seen = new Set<string>();
@@ -147,6 +156,7 @@ export async function assertJiaowubaoPayrollAuthority(input: Readonly<{
       return parsed;
     });
     const projection = projectJiaowubaoCompletedLessonRecords({ records, scheduleRecords, stateRows: input.stateRows });
-    rows.forEach((row) => assertJiaowubaoPayrollProjectedSummary(row, projection));
+    const teachers = payrollTeachers(projection);
+    rows.forEach((row) => assertJiaowubaoPayrollProjectedSummary(row, projection, teachers));
   }
 }

@@ -106,6 +106,7 @@ import {
 import { opsSourceIsStale, partitionOpsSources } from "@/lib/ops-source-lifecycle";
 import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
+import { branchBlockReason, currentBranchReview, payrollTeachers, type PayrollBranchReview, type PayrollTeacher } from "@/lib/payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow } from "@/lib/payroll-export";
 import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, payrollWriteRejection, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
@@ -805,6 +806,7 @@ type PayrollRow = {
   section?: string;
   currency?: "CNY" | "AUD" | "NZD";
   hourAdjustment?: PayrollHourAdjustment;
+  branchReview?: PayrollBranchReview;
   hourAdjustmentReview?: ReturnType<typeof payrollAdjustmentReview>;
   bankBsb?: string;
   teacherName?: string;
@@ -3281,22 +3283,32 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const [jiaowubaoCompletedLessonSyncing, setJiaowubaoCompletedLessonSyncing] = useState(false);
   const [jiaowubaoCompletedLessonExporting, setJiaowubaoCompletedLessonExporting] = useState(false);
   const jiaowubaoCompletedLessonExportRunRef = useRef(false);
+  const payrollSourceTeachers = useMemo(() => jiaowubaoCompletedLessonFeed?.state === "complete"
+    ? payrollTeachers(jiaowubaoCompletedLessonFeed) : [], [jiaowubaoCompletedLessonFeed]);
   const jiaowubaoCompletedLessonEvidenceByTeacherMonth = useMemo(() => {
     const evidence = new Map<string, Readonly<{
-      summary: JiaowubaoCompletedLessonTeacherSummary;
+      summary: PayrollTeacher;
       lines: readonly PayrollLine[];
+      draftLines: readonly PayrollLine[];
     }>>();
     if (jiaowubaoCompletedLessonFeed?.state !== "complete") return evidence;
-    for (const summary of jiaowubaoCompletedLessonFeed.teachers) {
+    for (const summary of payrollSourceTeachers) {
       if (!summary.teacherId) continue;
       const details = jiaowubaoCompletedLessonEvidenceItemsForTeacher(jiaowubaoCompletedLessonFeed, summary);
+      const keys = summary.branchDraft?.keys;
+      const lines = jiaowubaoCompletedLessonEvidenceLines(details);
       evidence.set(payrollTeacherMonthKey(summary.teacherId, jiaowubaoCompletedLessonFeed.month), Object.freeze({
         summary,
-        lines: Object.freeze(jiaowubaoCompletedLessonEvidenceLines(details)),
+        lines,
+        draftLines: keys ? lines.filter((line) => line.sourceKey && keys.has(line.sourceKey)) : lines,
       }));
     }
     return evidence;
-  }, [jiaowubaoCompletedLessonFeed]);
+  }, [jiaowubaoCompletedLessonFeed, payrollSourceTeachers]);
+  const editingBranch = payrollDraft && jiaowubaoCompletedLessonEvidenceByTeacherMonth.get(
+    payrollTeacherMonthKey(payrollDraft.teacherId, payrollDraft.month),
+  )?.summary.branchDraft;
+  const previousBranch = payrollDraft && currentBranchReview(payrollDraft.branchReview, payrollDraft) ? payrollDraft.branchReview : undefined;
   const automaticLedgerPayrollRows = useMemo(() => {
     const grouped = new Map<string, TeacherPayrollLedgerRow[]>();
     const timezone = cleanTimezone(displayPreferences.timezone);
@@ -3346,7 +3358,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const automaticJiaowubaoPayrollRows = useMemo(() => {
     if (jiaowubaoCompletedLessonFeed?.state !== "complete") return [];
     const rows: PayrollRow[] = [];
-    for (const summary of jiaowubaoCompletedLessonFeed.teachers) {
+    for (const { summary, draftLines } of jiaowubaoCompletedLessonEvidenceByTeacherMonth.values()) {
       const sourceHours = summary.sourceHours;
       const trialHours = summary.trialSourceHours;
       if (!jiaowubaoCompletedLessonCanGeneratePayroll(summary)
@@ -3354,9 +3366,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         || sourceHours === null
         || trialHours === null
         || !teachers.some((teacher) => teacher.id === summary.teacherId)) continue;
-      const details = jiaowubaoCompletedLessonEvidenceItemsForTeacher(jiaowubaoCompletedLessonFeed, summary);
       const teacher = teachers.find((item) => item.id === summary.teacherId);
-      const lines = jiaowubaoCompletedLessonEvidenceLines(details);
+      const lines = [...draftLines];
       rows.push({
         id: `AUTO-JWB-${summary.teacherId}-${jiaowubaoCompletedLessonFeed.month}`,
         teacherId: summary.teacherId,
@@ -3383,11 +3394,11 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       });
     }
     return rows;
-  }, [jiaowubaoCompletedLessonFeed, teachers]);
+  }, [jiaowubaoCompletedLessonEvidenceByTeacherMonth, jiaowubaoCompletedLessonFeed, teachers]);
   const unmatchedJiaowubaoPayrollExportRows = useMemo<PayrollExportRow[]>(() => {
     if (jiaowubaoCompletedLessonFeed?.state !== "complete") return [];
     const persistedKeys = new Set(payroll.map((row) => payrollTeacherMonthKey(row.teacherId, row.month)));
-    return jiaowubaoCompletedLessonFeed.teachers
+    return payrollSourceTeachers
       .filter((summary) => {
         const automatic = jiaowubaoCompletedLessonCanGeneratePayroll(summary)
           && Boolean(summary.teacherId && teachers.some((teacher) => teacher.id === summary.teacherId));
@@ -3421,7 +3432,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         };
       })
       .filter((row): row is PayrollExportRow => row !== null);
-  }, [jiaowubaoCompletedLessonFeed, payroll, teachers]);
+  }, [jiaowubaoCompletedLessonFeed, payroll, payrollSourceTeachers, teachers]);
   const automaticPayrollRows = useMemo(() => {
     const existingPairs = new Set(payroll.map((row) => payrollTeacherMonthKey(row.teacherId, row.month)));
     const jiaowubaoPairs = new Set(automaticJiaowubaoPayrollRows.map((row) => payrollTeacherMonthKey(row.teacherId, row.month)));
@@ -3447,7 +3458,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           sourceHours: source.summary.sourceHours,
           sourceLessonCount: source.summary.sourceLessonCount,
           sourceNoShowHours: null,
-          lines: source.lines,
+          lines: source.draftLines,
         } : currentFeedForRow ? {
           sourceHours: null,
           sourceLessonCount: null,
@@ -3503,12 +3514,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   );
   const sourceOnlyPayrollTeachers = useMemo(() => {
     if (jiaowubaoCompletedLessonFeed?.state !== "complete" || jiaowubaoCompletedLessonFeed.month !== activePayrollMonth) return [];
-    return jiaowubaoCompletedLessonFeed.teachers.filter((summary) => (
+    return payrollSourceTeachers.filter((summary) => (
       !jiaowubaoCompletedLessonCanGeneratePayroll(summary)
       || !summary.teacherId
       || !teachers.some((teacher) => teacher.id === summary.teacherId)
     ));
-  }, [activePayrollMonth, jiaowubaoCompletedLessonFeed, teachers]);
+  }, [activePayrollMonth, jiaowubaoCompletedLessonFeed, payrollSourceTeachers, teachers]);
   const [messageFilter, setMessageFilter] = useState("open");
   const [messageQuery, setMessageQuery] = useState("");
   const [fileFilter, setFileFilter] = useState("all");
@@ -10009,13 +10020,25 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     })
       && !jiaowubaoCompletedLessonExporting
       && (monthPayroll.length > 0 || unmatchedJiaowubaoPayrollExportRows.length > 0);
-    const cnyTotal = monthPayroll
+    const branchFor = (row: PayrollRow) => jiaowubaoCompletedLessonEvidenceByTeacherMonth.get(
+      payrollTeacherMonthKey(row.teacherId, row.month),
+    )?.summary.branchDraft;
+    const verifiedBranch = (row: PayrollDisplayRow) => !row.paymentReviewOnly && currentBranchReview(row.branchReview, row)
+      ? row.branchReview : undefined;
+    const sourceLabel = (row: PayrollDisplayRow, hasVariance: boolean) => {
+      if (hasVariance) return `差异 ${formatPayrollHours(row.hourVariance)}`;
+      if (row.sourceHours == null) return "来源待核对";
+      if (!branchFor(row)) return "已匹配";
+      return verifiedBranch(row) ? "分校已核实" : "分校待核实";
+    };
+    const counted = monthPayroll.filter((row) => !branchFor(row) || (row.status === "已锁定" && verifiedBranch(row)));
+    const cnyTotal = counted
       .filter((row) => row.currency === "CNY")
       .reduce((total, row) => total + row.amount, 0);
-    const audTotal = monthPayroll
+    const audTotal = counted
       .filter((row) => row.currency === "AUD")
       .reduce((total, row) => total + row.amount, 0);
-    const nzdTotal = monthPayroll.filter((row) => row.currency === "NZD").reduce((sum, row) => sum + row.amount, 0);
+    const nzdTotal = counted.filter((row) => row.currency === "NZD").reduce((sum, row) => sum + row.amount, 0);
     const totalHours = monthPayroll.reduce(
       (total, row) =>
         total + payrollHoursForDisplay(row),
@@ -10042,6 +10065,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       })) {
         return `${JIAOWUBAO_PAYROLL_SOURCE_VERSION_REVIEW_REASON}，不能锁定或付款。`;
       }
+      const branchReason = branchBlockReason(source.summary, row);
+      if (branchReason) return branchReason;
       if (!confirmedJiaowubaoPay(row, source.summary.sourceHours)) return "请先核对计薪课时和时薪。";
       return !jiaowubaoCompletedLessonCanGeneratePayroll(source.summary)
         ? "该老师的教务宝课时或试听分类仍待核对，不能锁定或付款。"
@@ -10364,6 +10389,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               });
               const paymentMode = freshFeed.provisional || row.paymentReviewOnly || !source || !sourceVersionIsCurrent
                 || !jiaowubaoCompletedLessonCanGeneratePayroll(source.summary) || row.status === "需核对"
+                || branchBlockReason(source.summary, row) || (source.summary.branchDraft && row.status !== "已锁定")
                 || (salaryExport && salaryNeedsReview(row))
                 ? "review_only"
                 : "payable";
@@ -10379,6 +10405,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
                 payrollHours: paymentMode === "review_only" ? 0 : payrollHoursForDisplay(row),
                 hourlyRate: paymentMode === "review_only" ? undefined : row.rateRange?.[0],
                 hourAdjustment: paymentMode === "review_only" ? undefined : row.hourAdjustment,
+                branchReview: salaryExport && paymentMode === "payable" ? row.branchReview : undefined,
                 bankBsb: paymentMode === "review_only" ? undefined : row.bankBsb,
                 sourceHours: currentEvidence.sourceHours,
                 sourceLessonCount: currentEvidence.sourceLessonCount,
@@ -10676,15 +10703,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
                             </small>
                           </span>
                           <span className={hasVariance ? "low-hours" : ""}>
-                            {row.sourceHours === null || row.sourceHours === undefined ? "待核对" : formatPayrollHours(row.sourceHours)}
-                            <small>
-                              {hasVariance
-                                ? `差异 ${formatPayrollHours(row.hourVariance)}`
-                                : row.sourceHours === null ||
-                                    row.sourceHours === undefined
-                                  ? "来源待核对"
-                                  : "已匹配"}
-                            </small>
+                            {formatPayrollHours(row.sourceHours)}
+                            <small>{sourceLabel(row, hasVariance)}</small>
                           </span>
                           <strong>
                             {payrollSuggestion(row)}
@@ -10767,6 +10787,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
                   </div>
                   <div className="detail-section">
                     <span>费率与说明</span>
+                    {branchFor(selectedPayroll) && <p>{verifiedBranch(selectedPayroll)
+                      ? `已核实分校 · ${selectedPayroll.branchReview?.branch}` : `分校待核实 · ${branchFor(selectedPayroll)?.candidates} 节课`}</p>}
                     <strong>
                       {selectedPayroll.rateRange?.length
                         ? selectedPayroll.rateRange
@@ -10848,7 +10870,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
                             sourceHours,
                             sourceLessonCount: source.summary.sourceLessonCount,
                             sourceNoShowHours: null,
-                            lines: source.lines,
+                            lines: source.draftLines,
                           }),
                           lessons: Number(Math.max(0, sourceHours - trialHours).toFixed(4)),
                           trialLessons: trialHours,
@@ -13131,6 +13153,20 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     const teacherName = String(data.get("teacherName") ?? "").trim();
     const month = String(data.get("month") ?? "").trim();
     const currency = String(data.get("currency") ?? payrollDraft.currency ?? "AUD") as PayrollRow["currency"];
+    const branch = String(data.get("reviewedBranch") ?? "").trim();
+    const verified = data.has("confirmBranch");
+    const branchReview = verified ? {
+      branch, teacherId: payrollDraft.teacherId, month, reviewedBy: sessionOperator, reviewedAt: new Date().toISOString(),
+      sourceRevision: payrollDraft.sourceRevision ?? "", sourceProjectionRevision: payrollDraft.sourceProjectionRevision ?? "",
+    } : undefined;
+    if (verified && (!editingBranch || editingBranch.excluded || !currentBranchReview(branchReview, payrollDraft))) {
+      notify("请填写已核实的分校名称或编号。");
+      return;
+    }
+    if (branch && !verified) {
+      notify("请勾选分校核实确认，或清空分校后只保存草稿。");
+      return;
+    }
     const fallbackRate = Number(data.get("defaultRate") ?? 0);
     if (!teacherName || !month || !Number.isFinite(fallbackRate) || fallbackRate < 0) {
       notify("请填写有效的老师姓名、薪资月份和课时费");
@@ -13211,6 +13247,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           section: String(data.get("section") ?? persistedDraft.section ?? "教师薪资").trim() || "教师薪资",
           hourAdjustment,
           hourAdjustmentReview: review,
+          branchReview,
           bankBsb: currency === "AUD" ? String(data.get("bankBsb") ?? "").trim() : undefined,
           bankName: String(data.get("bankName") ?? "").trim(),
           bankAccount: String(data.get("bankAccount") ?? "").trim(),
@@ -13231,7 +13268,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           amount,
           teacherTotalAmount: amount,
           ...(sourceEvidenceOnly ? { lineAmount: undefined } : {}),
-          status: "需核对",
+          status: branchReview ? "可审核" : "需核对",
           lockedBy: undefined,
           lockedAt: undefined,
         };
@@ -13251,7 +13288,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       setPayrollDraft(null);
       setPayrollDraftSourceIndex(null);
       setModal(null);
-      notify(wasLocked ? "薪资已更新并重置为需核对" : "薪资与费率已更新，等待重新核对");
+      notify(branchReview ? "分校已核实，薪资已保存，待锁定" : wasLocked ? "薪资已更新并重置为需核对" : "薪资与费率已更新，等待重新核对");
     } catch (error) {
       notify(error instanceof Error ? `薪资修改保存失败：${error.message}` : "薪资修改保存失败");
     }
@@ -14912,6 +14949,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         <form className="form-grid" onSubmit={submitPayrollEdit}>
           <label>薪资显示姓名<input name="teacherName" data-dialog-autofocus="true" defaultValue={payrollDraft.teacherName ?? teacherById(payrollDraft.teacherId)?.name ?? payrollDraft.teacherId} required /></label>
           <label>薪资月份<input name="month" type="month" defaultValue={payrollDraft.month ?? activePayrollMonth} readOnly={payrollDraft.source === "jiaowubao-completed-lessons"} required /></label>
+          {editingBranch && (editingBranch.excluded ? <div className="form-notice span-2">
+            另有 {editingBranch.excluded} 节课待核对，未计入此草稿。当前仅可保存草稿。
+          </div> : <>
+            <label>授课分校（待核时留空）<input name="reviewedBranch" maxLength={80} defaultValue={previousBranch?.branch ?? ""} placeholder="分校名称或编号" /></label>
+            <label className="checkbox-field"><input name="confirmBranch" type="checkbox" defaultChecked={Boolean(previousBranch)} />已核实本月该教师的 {editingBranch.candidates} 节课所属分校</label>
+          </>)}
           <label>教师类别<input name="section" defaultValue={payrollDraft.section ?? "教师薪资"} /></label>
           <label>币种<select name="currency" defaultValue={payrollDraftSourceIndex === null ? "" : payrollDraft.currency ?? ""} required><option value="" disabled>请选择结算币种</option><option value="AUD">澳币</option><option value="CNY">人民币</option><option value="NZD">新西兰元</option></select></label>
           <label>默认课时费<input name="defaultRate" type="number" min="0" step="0.01" defaultValue={payrollDraft.rateRange?.[0] ?? (payrollDraft.source === "jiaowubao-completed-lessons" ? "" : payrollDraft.lines?.[0]?.rate ?? 0)} required /></label>

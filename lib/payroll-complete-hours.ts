@@ -135,11 +135,13 @@ function associationIssue(schedule: PayrollExportScheduleEvidence, lessons: read
   return null;
 }
 
+export const missingBranchIssue = "分校来源缺失，学生关联为候选，待核对";
+
 function scheduleRecords(schedule: PayrollExportScheduleEvidence, lessons: readonly Lesson[], duplicateCalendar: boolean) {
   const conflict = associationIssue(schedule, lessons, duplicateCalendar);
   const members = conflict ? [] : lessons;
   const historical = members.some((lesson) => isJiaowubaoCompletedLessonUnknownBranchId(lesson.branchId));
-  const issue = conflict ?? (historical ? "分校来源缺失，学生关联为候选，待核对" : undefined);
+  const issue = conflict ?? (historical ? missingBranchIssue : undefined);
   return (schedule.teachers.length ? schedule.teachers : [null]).map((role) => {
     const record = roleRecord(schedule, role, members, "教务宝开放 API 双源", issue);
     if (conflict) return { ...record, studentKey: "unallocated", studentName: "未分配老师课时（关联待核对）" };
