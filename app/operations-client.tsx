@@ -108,7 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow } from "@/lib/payroll-export";
-import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, PayrollUndoDeferredError, previousMelbournePayrollMonth } from "@/lib/payroll-month";
+import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
 import { undoPayrollLocks, type PayrollLockReceipt } from "@/lib/payroll-lock-undo";
 import {
   currentJiaowubaoPayrollExportEvidence,
@@ -1010,6 +1010,12 @@ type SharedSyncState = "synced" | "saving" | "offline" | "error" | "conflict";
 
 type SharedStateDesired<T> = T | ((current: T) => T);
 
+function currentPayrollConflict<T>(row: RemoteStateRow<T> | undefined, accessChanged: boolean, version: number, value: T) {
+  if (accessChanged || row?.entity !== "payroll" || !Number.isSafeInteger(row.version) || !Array.isArray(row.payload)) return null;
+  if (row.version > version) return row;
+  return row.version === version && matchesCommittedSharedPayload("payroll", row.payload, value) ? row : null;
+}
+
 type ToastState = {
   id: string;
   message: string;
@@ -1693,9 +1699,11 @@ function useSharedState<T>(
       const body = receivedBody ?? {};
 
       if (!optimistic && response.status === 409) {
-        if (body.current && !body.accessChanged) applyRemote(body.current as RemoteStateRow<T>);
+        const current = currentPayrollConflict<T>(body.current, body.accessChanged, versionRef.current, valueRef.current);
+        if (current) applyRemote(current);
         onSync("conflict", "薪资保存冲突，请刷新后重新核对。");
-        throw Object.assign(new Error(body.error || "薪资保存冲突"), { sharedKnownConflict: true });
+        const conflict = new PayrollWriteConflict(body.error || "薪资保存冲突", current !== null);
+        throw Object.assign(conflict, { sharedKnownConflict: true });
       }
       if (response.status === 409 && body.current) {
         const current = body.current as RemoteStateRow<T>;
@@ -10033,6 +10041,23 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ? "该老师当前只有待核对来源资料，不能锁定或付款。"
         : null;
     };
+    const notifyPayrollLock = (message: string, receipts: PayrollLockReceipt<PayrollRow>[], action: string, detail: string) => {
+      const revert = (current: PayrollRow[]) => undoPayrollLocks(current, receipts);
+      const undo = async () => {
+        notify("正在撤销薪资锁定…");
+        try {
+          await mutatePayrollAndCommit(revert, "undo");
+        } catch (error) {
+          const failure = payrollUndoFailure(error, () => revert(getCurrentPayrollState()
+            .filter((item): item is PayrollRow => !("kind" in item))));
+          notify(failure.message, failure.retry ? undo : undefined);
+          return;
+        }
+        addAudit(action, detail, "amber");
+        notify("已撤销薪资锁定");
+      };
+      notify(message, undo);
+    };
     const revalidateJiaowubaoPayrollLock = async (rows: readonly PayrollRow[]) => {
       const reviewedFeed = jiaowubaoCompletedLessonFeed;
       if (reviewedFeed?.state !== "complete" || reviewedFeed.month !== activePayrollMonth) {
@@ -10067,21 +10092,6 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     };
     const hasUnresolvedJiaowubaoEvidence = (row: PayrollDisplayRow) => {
       return jiaowubaoPayrollLockBlockReason(row) !== null;
-    };
-    const notifyPayrollLock = (message: string, receipts: PayrollLockReceipt<PayrollRow>[], action: string, detail: string) => {
-      const undo = async () => {
-        notify("正在撤销薪资锁定…");
-        try {
-          await mutatePayrollAndCommit((current) => undoPayrollLocks(current, receipts), "undo");
-        } catch (error) {
-          if (error instanceof PayrollUndoDeferredError) notify(error.message, undo);
-          else notify(error instanceof Error ? `撤销失败：${error.message}` : "撤销薪资锁定失败");
-          return;
-        }
-        addAudit(action, detail, "amber");
-        notify("已撤销薪资锁定");
-      };
-      notify(message, undo);
     };
     const lockPayrollRow = (target: PayrollDisplayRow) => {
       const lockBlockReason = jiaowubaoPayrollLockBlockReason(target);

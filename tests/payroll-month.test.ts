@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { mergeConcurrentPayload } from "../lib/concurrent-payload-merge";
 import { undoPayrollLocks } from "../lib/payroll-lock-undo";
-import { canPollAbsentPayrollMonth, createPayrollWriteGuard, loadCommittedPayrollForExport, createPayrollAbsentMonthWake, previousMelbournePayrollMonth } from "../lib/payroll-month";
+import { canPollAbsentPayrollMonth, createPayrollWriteGuard, loadCommittedPayrollForExport, createPayrollAbsentMonthWake, payrollUndoFailure, PayrollWriteConflict, previousMelbournePayrollMonth } from "../lib/payroll-month";
 
 test("a local lock merged after a 409 cannot enter the salary workbook at the server version", async () => {
   const first = { id: "A", status: "需核对", amount: 40, bankAccount: "synthetic" };
@@ -82,6 +82,35 @@ test("a queued undo is retryable after a failed edit and never runs twice", asyn
   assert.equal(attempts, 0);
   assert.equal(guard.ready(), false);
   assert.equal(await undo(), 1);
+  assert.equal(guard.ready(), true);
+});
+
+test("an undo PUT conflict offers a manual retry only for a complete unchanged lock set", async () => {
+  const receipts = ["a", "b"].map((id) => {
+    const before = { id, status: "可审核", note: "reviewed" };
+    return { before, after: { ...before, status: "已锁定" } };
+  });
+  const other = { id: "c", status: "需核对", note: "remote edit" };
+  const [a, b] = receipts.map((receipt) => receipt.after);
+  const guard = createPayrollWriteGuard();
+  let rows = [a, b];
+  const undo = () => undoPayrollLocks(rows, receipts);
+  const conflict = new PayrollWriteConflict("409", true);
+  await assert.rejects(guard.commit(async () => {
+    undo();
+    rows = [other, b, a];
+    throw conflict;
+  }, "undo"), (error) => error === conflict);
+  assert.equal(guard.ready(), false);
+  assert.equal(payrollUndoFailure(conflict, undo).retry, true);
+  assert.deepEqual(rows, [other, b, a]);
+  for (const stale of [[a], [a, b, b], [a, { ...b, note: "changed" }]]) {
+    assert.equal(payrollUndoFailure(conflict, () => undoPayrollLocks(stale, receipts)).retry, false);
+  }
+  assert.equal(payrollUndoFailure(new PayrollWriteConflict("access changed", false), undo).retry, false);
+  assert.equal(payrollUndoFailure(new Error("unknown"), undo).retry, false);
+  await guard.commit(async () => { rows = undo(); }, "undo");
+  assert.deepEqual(rows, [other, receipts[1].before, receipts[0].before]);
   assert.equal(guard.ready(), true);
 });
 

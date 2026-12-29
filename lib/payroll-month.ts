@@ -1,8 +1,29 @@
 import { structurallyEqual } from "./concurrent-payload-merge";
 import { fetchJsonWithTimeout, type SharedStateFetch } from "./shared-state-recovery";
 
-export class PayrollUndoDeferredError extends Error {
+export class PayrollWriteConflict extends Error {
+  constructor(message: string, readonly hasCurrent: boolean) {
+    super(message);
+  }
+}
+
+class PayrollUndoDeferredError extends Error {
   readonly name = "PayrollUndoDeferredError";
+}
+
+export function payrollUndoFailure(error: unknown, validateLocks: () => void) {
+  if (error instanceof PayrollUndoDeferredError || (error instanceof PayrollWriteConflict && error.hasCurrent)) {
+    try {
+      validateLocks();
+    } catch {
+      return { retry: false, message: "薪资资料已更新，不能撤销旧的锁定。请重新核对当前记录。" };
+    }
+    return {
+      retry: true,
+      message: error instanceof PayrollUndoDeferredError ? error.message : "保存冲突，锁定尚未撤销。请核对后重试。",
+    };
+  }
+  return { retry: false, message: error instanceof Error ? `撤销失败：${error.message}` : "撤销薪资锁定失败" };
 }
 
 /** Only an undo can wait behind a write. Its callback must check the latest lock receipts. */
@@ -14,7 +35,8 @@ export function createPayrollWriteGuard() {
     ready: () => !pending && !failed,
     async commit<T>(save: () => Promise<T>, intent: "write" | "undo" = "write") {
       if (pending && (intent !== "undo" || undoPending)) throw new Error("薪资正在保存，请稍后重试。");
-      const request = (pending ?? Promise.resolve()).then(save, () => {
+      const request = (pending ?? Promise.resolve()).then(save, (error: unknown) => {
+        if (error instanceof PayrollWriteConflict) throw error;
         throw new PayrollUndoDeferredError("上一笔薪资保存未确认，锁定尚未撤销。请核对后重试。");
       });
       pending = request;
