@@ -1,10 +1,11 @@
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
-import type { PayrollWorkbookExport } from "@/lib/payroll-export";
+import { payrollSettlement } from "@/lib/payroll-settlement";
+import type { PayrollExportRow, PayrollWorkbookExport } from "@/lib/payroll-export";
 import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
 
 type Value = string | number | null;
-type Cell = Readonly<{ value: Value; style: number }>;
-type Sheet = { name: string; rows: Cell[][]; widths: number[]; merges?: string[]; rowHeights: Map<number, number> };
+type Cell = Readonly<{ value: Value; style: number; formula?: string }>;
+type Sheet = { name: string; rows: Cell[][]; widths: number[]; merges?: string[]; printA4?: boolean; rowHeights: Map<number, number> };
 const cell = (value: Value, style = typeof value === "number" ? 19 : 18): Cell => ({ value, style });
 const hours = (value: number | null, style = 16) => cell(value === null ? "待核对" : Math.abs(value) > 1_000_000_000_000 ? String(value) : value, style);
 function total(records: readonly CompleteHourRecord[]) {
@@ -59,6 +60,189 @@ function mainSheet(groups: CompleteHourRecord[][], year: number, month: number):
   return { name: "Sheet1", rows, widths, merges: ["A1:I1", "A2:I2"], rowHeights };
 }
 
+const salaryRegions = [
+  ["CNY", "国内", "银行卡号", "开户行"], ["AUD", "澳洲", "BSB", "ACC"], ["NZD", "新西兰", "银行名称", "账户信息"],
+] as const;
+
+// Formula text is built only from fixed cell references. All user data stays in
+// inline strings, including names, bank fields, and reasons starting with '='.
+function calculated(formula: string, value: number | string, style = 20): Cell {
+  return { formula, value, style: typeof value === "string" ? 7 : style };
+}
+
+function salaryRoleIsComplete(record: CompleteHourRecord) {
+  return record.credit && record.hours !== null && record.hours >= 0
+    && record.studentKey !== "unallocated" && record.lessons.length > 0;
+}
+
+function salaryLockMatches(row: PayrollExportRow) {
+  return row.status === "已锁定" && row.lockedBy?.trim() && row.lockedAt && row.teacherId
+    && (row.hourlyRate ?? 0) > 0 && row.teacherKey === `internal:${row.teacherId}`;
+}
+
+function agreesWithPayroll(settled: ReturnType<typeof payrollSettlement>, row: PayrollExportRow) {
+  return settled?.hours === row.payrollHours && settled.amount === row.amount;
+}
+
+function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourRecord[]) {
+  if (!row || row.paymentMode === "review_only") return null;
+  const source = total(records);
+  const rate = row.hourlyRate;
+  if (!salaryLockMatches(row)) throw new Error("工资导出需要核实老师身份及锁定记录。");
+  if (!rate || source === null || source !== row.sourceHours || !records.every(salaryRoleIsComplete)) {
+    throw new Error("工资导出需要已锁定的老师和完整课时。");
+  }
+  const settlement = payrollSettlement(source, rate, row.hourAdjustment);
+  if (!agreesWithPayroll(settlement, row)) {
+    throw new Error("计薪课时或薪资不一致，请重新核对。");
+  }
+  return { ...row, hourlyRate: rate };
+}
+
+const missing = "缺少数据";
+type SalaryTeacher = ReturnType<typeof salaryTeachers>[number];
+type SalaryPay = NonNullable<SalaryTeacher["pay"]>;
+
+function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord[][]) {
+  const byTeacher = new Map(input.rows.map((row) => [row.teacherKey, row]));
+  const teachers = groups.map((records) => {
+    const row = byTeacher.get(records[0].teacherKey);
+    byTeacher.delete(records[0].teacherKey);
+    const pay = checkedSalary(row, records);
+    const students = completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial]))
+      .map((group) => ({ name: group[0].studentName, hours: total(group), note: issues(group) }))
+      .filter((student) => student.hours !== 0);
+    return { name: pay?.teacherName ?? records[0].teacherName, students, pay };
+  }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
+  if ([...byTeacher.values()].some((row) => row.paymentMode === "payable" || (row.sourceHours ?? 0) > 0)) {
+    throw new Error("缺少老师角色课时。");
+  }
+  return teachers;
+
+}
+
+function salaryBankColumns(pay: SalaryPay) {
+  if (pay.currency === "CNY") return [pay.bankAccount, pay.bankName];
+  return [pay.currency === "AUD" ? pay.bankBsb : pay.bankName, pay.bankAccount];
+}
+
+function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPay, index: number) {
+  const { students, name } = teacher;
+  const details = pay.hourAdjustment
+    ? [...students, { name: "计薪课时调整", hours: pay.hourAdjustment.hours, note: pay.hourAdjustment.reason }]
+    : students;
+  const start = rows.length + 1;
+  const end = start + details.length - 1;
+  const color = 8 + ((index - 1) % 3) * 2;
+  const [k, l] = salaryBankColumns(pay);
+  const bank = (value?: string) => value?.trim() ? cell(value.trim(), 14) : cell(missing, 7);
+  for (const detail of details) {
+    const n = rows.length + 1;
+    const head = n === start;
+    if (detail.hours === null) throw new Error("缺少计薪明细课时。");
+    const sub = Number((detail.hours * pay.hourlyRate).toFixed(6));
+    const line = [cell(detail.name, color + 1), cell(detail.hours, 21), cell(pay.hourlyRate, 20),
+      calculated(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>0),D${n}*E${n},"${missing}")`, sub)];
+    const note = cell(detail.note || null, 14);
+    if (!head) {
+      rows.push([cell(null), cell(null), ...line, cell(null), cell(null), note]);
+      continue;
+    }
+    const sum = (column: string, digits: number, value: number, style: number) => {
+      const range = `${column}${start}:${column}${end}`;
+      return calculated(`IF(COUNT(${range})=${details.length},ROUND(SUM(${range}),${digits}),"${missing}")`, value, style);
+    };
+    rows.push([cell(index, color), cell(name, color), ...line,
+      sum("D", 4, pay.payrollHours, 21), sum("F", 2, pay.amount, 20), note,
+      cell(pay.section, 14), bank(k), bank(l), cell(pay.paymentNote ?? null, 14)]);
+  }
+}
+
+function appendSalaryRegion(rows: Cell[][], teachers: SalaryTeacher[], labels: typeof salaryRegions[number]) {
+  const [currency, region, bankLabel, accountLabel] = labels;
+  rows.push(header(["序号", currency === "CNY" ? "教师姓名" : "Teacher Name", "学生姓名", "课时（小时）", "课时费单价（小时）",
+    `合计（${currency}）`, "老师总课时（小时）", `老师总薪资（${currency}）`, "老师薪资备注", "教师类别", bankLabel, accountLabel, "备注"], 4));
+  const first = rows.length + 1;
+  let index = 0, cents = 0, units = 0;
+  for (const teacher of teachers) {
+    const pay = teacher.pay;
+    if (!pay || pay.currency !== currency) continue;
+    appendTeacherRows(rows, teacher, pay, ++index);
+    cents += Math.round(pay.amount * 100);
+    units += Math.round(pay.payrollHours * 10000);
+    if (!Number.isSafeInteger(cents) || !Number.isSafeInteger(units)) throw new Error("薪资小计超出安全范围。");
+  }
+  const end = rows.length;
+  const sum = (column: string, places: number, value: number, style: number) => index === 0 ? cell(0, style)
+    : calculated(`IF(COUNT(${column}${first}:${column}${end})=${index},ROUND(SUM(${column}${first}:${column}${end}),${places}),"${missing}")`, value, style);
+  rows.push([cell(`${region}小计（${currency}）`, 17), cell(index), cell("位教师"), cell(null), cell(null), cell(null),
+    sum("G", 4, units / 10000, 21), sum("H", 2, cents / 100, 20)]);
+}
+
+function appendPendingHours(rows: Cell[][], pending: SalaryTeacher[]) {
+  const first = rows.length + 1;
+  const pendingHours = pending.flatMap((teacher) => teacher.students.map((student) => student.hours));
+  for (const [index, teacher] of pending.entries()) {
+    teacher.students.forEach((student, n) => rows.push([cell(n ? null : index + 1), cell(n ? null : teacher.name),
+      cell(student.name, 14), student.hours === null ? cell(missing, 7) : cell(student.hours, 21),
+      cell(null), cell(null), cell(null), cell(null), cell(student.note || "待核对", 14)]));
+  }
+  const range = `D${first}:D${rows.length}`;
+  const hours = completeHourSum(pendingHours);
+  const total = pending.length ? calculated(`IF(COUNT(${range})=${pendingHours.length},ROUND(SUM(${range}),4),"${missing}")`, hours ?? missing, 21) : cell(0, 21);
+  rows.push([cell("待核对课时", 17), cell(null), cell(null), total]);
+  return { hours, ref: `D${rows.length}`, hasPending: pending.length > 0 };
+}
+
+function appendConvertedTotals(rows: Cell[][], subtotals: number[], pending: ReturnType<typeof appendPendingHours>) {
+  rows.push(header(["币种", "计薪课时", "原币金额", "汇率", "折人民币"]));
+  const first = rows.length + 1;
+  salaryRegions.forEach(([code], i) => {
+    const ref = subtotals[i];
+    const source = rows[ref - 1];
+    const n = rows.length + 1;
+    rows.push([cell(code), calculated(`G${ref}`, Number(source[6].value), 21), calculated(`H${ref}`, Number(source[7].value)),
+      i === 0 ? cell(1) : cell(missing, 7), calculated(`IF(AND(ISNUMBER(C${n}),OR(C${n}=0,AND(ISNUMBER(D${n}),D${n}>0))),IF(C${n}=0,0,ROUND(C${n}*D${n},2)),"${missing}")`,
+        i === 0 || source[7].value === 0 ? Number(source[7].value) : missing)]);
+  });
+  const last = rows.length;
+  const totals = rows.slice(first - 1, last);
+  const hoursSum = completeHourSum(totals.map((row) => Number(row[1].value)));
+  if (hoursSum === null) throw new Error("薪资汇总课时超出安全范围。");
+  const converted = totals.some((row) => typeof row[4].value !== "number") ? missing : Number(totals[0][4].value);
+  rows.push([cell("已锁定小计", 17), calculated(`IF(COUNT(B${first}:B${last})=3,ROUND(SUM(B${first}:B${last}),4),"${missing}")`, hoursSum, 21),
+    cell(null), cell(null), calculated(`IF(COUNT(E${first}:E${last})=3,ROUND(SUM(E${first}:E${last}),2),"${missing}")`, converted)]);
+  const allHours = completeHourSum([hoursSum, pending.hours]);
+  const sum = `IF(AND(ISNUMBER(B${last + 1}),ISNUMBER(${pending.ref})),ROUND(B${last + 1}+${pending.ref},4),"${missing}")`;
+  rows.push([cell("本月总计", 17), calculated(sum, allHours ?? missing, 21), cell(null), cell(null),
+    pending.hasPending ? cell(missing, 7) : calculated(`E${last + 1}`, converted)]);
+}
+
+function salarySheet(input: PayrollWorkbookExport, groups: CompleteHourRecord[][], year: number, month: number): Sheet {
+  const teachers = salaryTeachers(input, groups);
+  const rows: Cell[][] = [[cell(`${year}年${month}月教师薪资统计表`, 2)]];
+  const merges = ["A1:M1"];
+  const subtotals: number[] = [];
+  const section = (name: string) => {
+    rows.push([cell(name, 3)]);
+    merges.push(`A${rows.length}:M${rows.length}`);
+  };
+  for (const labels of salaryRegions) {
+    section(`${labels[1]} · ${labels[0]} · 仅含已锁定薪资`);
+    appendSalaryRegion(rows, teachers, labels);
+    subtotals.push(rows.length);
+  }
+  const pending = teachers.filter((teacher) => !teacher.pay);
+  section(`待核对 · ${pending.length} 位教师未计入工资，仅列来源课时`);
+  const pendingHours = appendPendingHours(rows, pending);
+  section("已锁定薪资汇总 · 请在 D 列填写本月已确认的外币兑人民币汇率");
+  appendConvertedTotals(rows, subtotals, pendingHours);
+  const widths = [21, 22, 30, 16, 17, 18, 17, 20, 32, 22, 26, 32, 36];
+  const rowHeights = fitRows(rows, widths, 28);
+  for (const ref of merges) rowHeights.set(Number(ref.slice(1, ref.indexOf(":"))), 40);
+  return { name: "Sheet1", rows, widths, merges, rowHeights, printA4: true };
+}
+
 function detailSheet(groups: CompleteHourRecord[][]): Sheet {
   const rows = [header(["序号", "教师姓名", "学生姓名", "课时（小时）", "课节数", "课程名称", "课节日期范围", "签到情况", "类型", "数据来源"])];
   for (const teacher of groups) {
@@ -107,12 +291,16 @@ function sourceSheet(input: PayrollWorkbookExport, records: CompleteHourRecord[]
     ["汇总规则", "按老师角色课时逐节汇总到老师—学生；小组课合列学生且只计一次角色课时，不按学生人数重复或拆分。缺失、冲突待核对，不用学生课时或排课时长代替。"],
     ["试听规则", "保留来源试听标记、共享试听账号或课程中的试听/测试标识。共享账号解析姓名是待核对候选；原始账号保留在《课节原始明细》。"],
     ["历史关联", "历史消课未提供分校时，只有唯一课节编号且日期、时间、课程、班级及老师角色资料一致，才展示待核对的候选学生关联；角色课时是来源值，不是已核准的学生分摊课时。其他来源冲突将角色课时与学生证据分行保留。"],
-    ["核验结果", roleHours === null ? "存在未知老师课时，汇总待核对；不得据此锁定薪资。" : `老师明细合计 ${roleHours.toFixed(2)} 小时 = 老师角色课时合计 ${roleHours.toFixed(2)} 小时；工资待补。`],
+    ["核验结果", roleHours === null ? "存在未知老师课时，汇总待核对；不得据此锁定薪资。" : input.exportMode === "salary_month"
+      ? `老师角色课时合计 ${roleHours} 小时，不含计薪调整。`
+      : `老师明细合计 ${roleHours.toFixed(2)} 小时 = 老师角色课时合计 ${roleHours.toFixed(2)} 小时；工资待补。`],
     ["学生消课来源行数", evidence.lessonRowCount], ["老师角色明细行数", evidence.schedules.reduce((sum, schedule) => sum + schedule.teachers.length, 0)],
     ["异常学生来源课时数", evidence.lessons.filter((lesson) => lesson.hoursIssue || lesson.hours === null).length],
     ["异常老师角色课时数", evidence.schedules.flatMap((schedule) => schedule.teachers).filter((teacher) => teacher.sourceTeacherHoursIssue || teacher.sourceTeacherHours === null).length],
     ["待核对课节", new Set(records.filter((record) => record.issues.length > 0).map((record) => record.calendarId)).size],
-    ["核对边界", "异常有限课时保留原值并计入来源合计，仍须核对，不代表已核准工资。来源未知或合计超出安全数值范围时显示待核对；单价、工资及银行资料不导出。"],
+    ["核对边界", input.exportMode === "salary_month"
+      ? "仅列已锁定薪资。计薪调整单列，原始课时不变。学生合列后按教师角色课时计费，每位教师合计时四舍五入到分。未核实的汇率请留空。"
+      : "异常有限课时保留原值并计入来源合计，仍须核对，不代表已核准工资。来源未知或合计超出安全数值范围时显示待核对；单价、工资及银行资料不导出。"],
     ["来源发布时间", evidence.publishedAt], ["来源修订", evidence.revision],
     ["映射修订", evidence.projectionRevision], ["导出时间", input.generatedAt],
   ];
@@ -128,7 +316,8 @@ export function completeHoursSheets(input: PayrollWorkbookExport, year: number, 
   if (!input.evidence) throw new Error("完整课时表缺少双源快照。");
   const records = completeHourRecords(input.evidence, input.month);
   const groups = teacherGroups(records);
-  const sheets = [mainSheet(groups, year, month), detailSheet(groups), rawSheet(records), sourceSheet(input, records, groups, year, month)];
+  const main = input.exportMode === "salary_month" ? salarySheet(input, groups, year, month) : mainSheet(groups, year, month);
+  const sheets = [main, detailSheet(groups), rawSheet(records), sourceSheet(input, records, groups, year, month)];
   sheets[1].rowHeights.set(1, 30); sheets[2].rowHeights.set(1, 30);
   return sheets;
 }
@@ -143,10 +332,11 @@ export function completeHoursStylesXml() {
     [6, 6, 1, "center", 0], [0, 6, 1, "left", 0], [6, 7, 1, "center", 0], [0, 7, 1, "left", 0],
     [6, 8, 1, "center", 0], [0, 8, 1, "left", 0], [0, 0, 1, "left", 0], [7, 1, 0, "center", 0],
     [0, 0, 1, "right", 164], [4, 7, 1, "left", 0], [0, 0, 1, "left", 0], [0, 0, 1, "right", 0],
+    [6, 0, 1, "right", 165], [0, 5, 1, "right", 166],
   ] as const;
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<numFmts count="1"><numFmt numFmtId="164" formatCode="0.##"/></numFmts>
+<numFmts count="3"><numFmt numFmtId="164" formatCode="0.##"/><numFmt numFmtId="165" formatCode="#,##0.00"/><numFmt numFmtId="166" formatCode="0.00##"/></numFmts>
 <fonts count="${fonts.length}">${fonts.map(([size, color, bold]) => `<font>${bold ? "<b/>" : ""}<sz val="${size}"/><color rgb="FF${color}"/><name val="Carlito"/></font>`).join("")}</fonts>
 <fills count="${fills.length + 2}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${fills.map((color) => `<fill><patternFill patternType="solid"><fgColor rgb="FF${color}"/></patternFill></fill>`).join("")}</fills>
 <borders count="2"><border/><border>${["left", "right", "top", "bottom"].map((side) => `<${side} style="thin"><color rgb="FFA6A6A6"/></${side}>`).join("")}</border></borders>

@@ -1188,6 +1188,71 @@ test("completed Jiaowubao student evidence never multiplies a teacher payroll to
     rateRange: [30],
   };
   transition("payroll", current, [payrollSummary, completedEvidence, payrollLedger]);
+  const adjusted = {
+    ...completedEvidence, currency: "NZD", hourAdjustment: { hours: -0.25, reason: "核减请假" },
+    amount: 52.5, teacherTotalAmount: 52.5,
+  };
+  transition("payroll", current, [payrollSummary, adjusted, payrollLedger]);
+  const locked = { ...adjusted, status: "已锁定", lockedBy: "reviewer", lockedAt: "2026-10-02T00:00:00.000Z" };
+  const withTeacher = (row: unknown) => [payrollSummary, row, payrollLedger];
+  transition("payroll", withTeacher(adjusted), withTeacher(locked));
+  transition("payroll", withTeacher(locked), withTeacher(completedEvidence));
+  for (const change of [
+    { bankBsb: "SYNTHETIC" }, { bankAccount: "CHANGED" }, { currency: "AUD" },
+    { hourAdjustment: { hours: -0.5, reason: "更正" }, amount: 45, teacherTotalAmount: 45 },
+    { rateRange: [40], amount: 70, teacherTotalAmount: 70 },
+  ]) {
+    assert.throws(() => transition("payroll", withTeacher(locked), withTeacher({ ...locked, ...change })), rejected);
+    assert.throws(() => transition("payroll", withTeacher(adjusted), withTeacher({ ...locked, ...change })), rejected);
+  }
+  assert.throws(() => transition("payroll", current, withTeacher(locked)), rejected);
+  const original = {
+    ...completedEvidence, sourceRevision: `sha256:${"a".repeat(64)}`, sourceProjectionRevision: `sha256:${"b".repeat(64)}`,
+  };
+  const changedLines = original.lines.map((line, index) => index ? line : { ...line, hours: 2 });
+  const offsetHours = { lessons: 2, sourceHours: 3, teacherTotalHours: 3, hourAdjustment: { hours: -1, reason: "核对" } };
+  for (const change of [
+    { ...offsetHours, lines: changedLines }, offsetHours, { lines: changedLines },
+    { trialLessons: 0, lessons: 2 }, { sourceLessonCount: 3 }, { month: "2026-08" },
+    { source: "manual", lines: [], lineCount: 0, amount: 0, teacherTotalAmount: 0 },
+    { sourceRevision: undefined, sourceProjectionRevision: undefined },
+  ]) {
+    assert.throws(() => transition("payroll", withTeacher(original), withTeacher({ ...original, ...change })), rejected);
+  }
+  transition("payroll", withTeacher(original), withTeacher({ ...original, ...adjusted }));
+  transition("payroll", withTeacher(original), withTeacher({
+    ...original, ...offsetHours, lines: changedLines, sourceRevision: `sha256:${"c".repeat(64)}`,
+  }));
+  const beforeRefresh = { ...original, ...adjusted };
+  const refreshed = { ...beforeRefresh, sourceProjectionRevision: `sha256:${"d".repeat(64)}` };
+  const choices = [
+    ["keep", refreshed],
+    ["change", { ...refreshed, hourAdjustment: { hours: 1, reason: "补课" }, amount: 90, teacherTotalAmount: 90 }],
+    ["cancel", { ...refreshed, hourAdjustment: undefined, amount: 60, teacherTotalAmount: 60 }],
+  ] as const;
+  for (const [action, next] of choices) {
+    const review = { action, sourceRevision: next.sourceRevision, sourceProjectionRevision: next.sourceProjectionRevision };
+    const revise = (hourAdjustmentReview?: unknown) => transition("payroll", withTeacher(beforeRefresh),
+      withTeacher({ ...next, hourAdjustmentReview }));
+    assert.throws(() => revise(), rejected);
+    assert.throws(() => revise({ ...review, action: "unconfirmed" }), rejected);
+    assert.throws(() => revise({ ...review, sourceProjectionRevision: original.sourceProjectionRevision }), rejected);
+    revise(review);
+  }
+  const changedHours = { ...beforeRefresh, sourceRevision: `sha256:${"f".repeat(64)}`, paymentNote: "复核" };
+  assert.throws(() => transition("payroll", withTeacher(beforeRefresh), withTeacher(changedHours)), rejected);
+  for (const invalid of [
+    { amount: 60, teacherTotalAmount: 60 },
+    { hourAdjustment: { hours: -0.25, reason: "  " } },
+    { hourAdjustment: { hours: -0.25001, reason: "精度错误" } },
+    { hourAdjustment: { hours: -3, reason: "超扣" }, amount: -30, teacherTotalAmount: -30 },
+    { sourceHours: 1.75, teacherTotalHours: 1.75 },
+  ]) {
+    assert.throws(() => transition("payroll", current, [payrollSummary, { ...adjusted, ...invalid }, payrollLedger]), rejected);
+  }
+  assert.throws(() => transition("payroll", current, [
+    { ...payrollSummary, hourAdjustment: adjusted.hourAdjustment }, payrollLedger,
+  ]), rejected);
 
   assert.throws(() => transition("payroll", current, [payrollSummary, {
     ...completedEvidence,

@@ -1,3 +1,4 @@
+import type { PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { completeHoursSheets, completeHoursStylesXml } from "@/lib/payroll-complete-template";
 import { createStoredOpenXmlZip, type OpenXmlPart } from "@/lib/openxml-xlsx";
@@ -41,7 +42,10 @@ export type PayrollExportRow = Readonly<{
   teacherName: string;
   month: string;
   section: string;
-  currency: "CNY" | "AUD";
+  currency: "CNY" | "AUD" | "NZD";
+  hourlyRate?: number;
+  hourAdjustment?: PayrollHourAdjustment;
+  bankBsb?: string;
   status: string;
   payrollHours: number;
   sourceHours?: number | null;
@@ -116,13 +120,13 @@ export type PayrollExportEvidence = Readonly<{
 export type PayrollWorkbookExport = Readonly<{
   month: string;
   generatedAt: string;
-  exportMode?: "hours_only" | "hours_complete";
+  exportMode?: "hours_only" | "hours_complete" | "salary_month";
   rows: readonly PayrollExportRow[];
   evidence?: PayrollExportEvidence;
 }>;
 
 type CellValue = string | number | null;
-type Cell = Readonly<{ value: CellValue; style?: number }>;
+type Cell = Readonly<{ value: CellValue; style?: number; formula?: string }>;
 type SheetRow = readonly Cell[];
 
 type AggregatedStudent = {
@@ -207,6 +211,11 @@ function columnName(column: number) {
 function cellXml(cell: Cell, row: number, column: number) {
   const reference = `${columnName(column)}${row}`;
   const style = cell.style === undefined ? "" : ` s="${cell.style}"`;
+  if (cell.formula) {
+    const numeric = typeof cell.value === "number";
+    const cached = numeric ? number(cell.value as number, reference) : xml(String(cell.value));
+    return `<c r="${reference}"${style}${numeric ? "" : ' t="str"'}><f>${xml(cell.formula)}</f><v>${cached}</v></c>`;
+  }
   if (cell.value === null) return `<c r="${reference}"${style}/>`;
   if (typeof cell.value === "number") {
     return `<c r="${reference}"${style}><v>${number(cell.value, reference)}</v></c>`;
@@ -215,12 +224,20 @@ function cellXml(cell: Cell, row: number, column: number) {
   return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
 }
 
+function printSettings(printA4 = false, landscape = false) {
+  const paper = printA4 ? ' paperSize="9"' : "";
+  const sheetPr = printA4 ? '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>' : "";
+  const pageSetup = `<pageSetup${paper} orientation="${landscape ? "landscape" : "portrait"}" fitToWidth="1" fitToHeight="0"/>`;
+  return { sheetPr, pageSetup };
+}
+
 function worksheetXml(input: Readonly<{
   rows: readonly SheetRow[];
   widths: readonly number[];
   merges?: readonly string[];
   freezeRows?: number;
   landscape?: boolean;
+  printA4?: boolean;
   rowHeights?: ReadonlyMap<number, number>;
 }>) {
   if (!input.rows.length || input.rows.length > MAX_WORKSHEET_ROWS) fail("XLSX 工作表行数无效。");
@@ -241,11 +258,10 @@ function worksheetXml(input: Readonly<{
   const merges = input.merges?.length
     ? `<mergeCells count="${input.merges.length}">${input.merges.map((reference) => `<mergeCell ref="${xml(reference)}"/>`).join("")}</mergeCells>`
     : "";
-  const pageSetup = input.landscape
-    ? '<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>'
-    : '<pageSetup orientation="portrait" fitToWidth="1" fitToHeight="0"/>';
+  const { sheetPr, pageSetup } = printSettings(input.printA4, input.landscape);
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  ${sheetPr}
   <dimension ref="A1:${columnName(maxColumns)}${input.rows.length}"/>
   <sheetViews><sheetView showGridLines="0" workbookViewId="0">${freeze}</sheetView></sheetViews>
   <sheetFormatPr defaultRowHeight="22"/>
@@ -347,7 +363,7 @@ function aggregateStudents(lines: readonly PayrollExportLine[]) {
 }
 
 function assertWorkbook(input: PayrollWorkbookExport) {
-  if (input.exportMode !== undefined && input.exportMode !== "hours_only" && input.exportMode !== "hours_complete") fail("导出模式无效。");
+  if (input.exportMode !== undefined && input.exportMode !== "hours_only" && input.exportMode !== "hours_complete" && input.exportMode !== "salary_month") fail("导出模式无效。");
   if (input.exportMode !== undefined && !input.evidence) fail("课时核对表缺少完整双源快照。");
   const match = MONTH.exec(input.month);
   if (!match) fail("导出月份格式无效。");
@@ -359,7 +375,10 @@ function assertWorkbook(input: PayrollWorkbookExport) {
   if (input.evidence) {
     const coverage = monthlyHourCoverage(input.month, input.evidence.dataThrough, input.evidence.provisional);
     if ([...input.evidence.lessons, ...input.evidence.schedules].some((row) => row.lessonDate < coverage.start || row.lessonDate > coverage.end)) fail("课时明细超出截止日期。");
-    if (coverage.provisional && input.exportMode === undefined) fail("月中课时资料不能导出付款表。");
+    if (input.exportMode === "salary_month" && (!input.evidence.revision || !input.evidence.projectionRevision)) {
+      fail("教师薪资表缺少来源或映射版本。");
+    }
+    if (coverage.provisional && (input.exportMode === undefined || input.exportMode === "salary_month")) fail("月中课时资料不能导出付款表。");
     integer(input.evidence.lessonRowCount, "消课来源行数", MAX_EVIDENCE_ROWS);
     integer(input.evidence.scheduleRowCount, "排课来源行数", MAX_EVIDENCE_ROWS);
     if (input.evidence.lessonRowCount !== input.evidence.lessons.length
@@ -417,7 +436,7 @@ function assertWorkbook(input: PayrollWorkbookExport) {
     if (teacherKeys.has(row.teacherKey)) fail("同一月份包含重复老师身份，不能导出。");
     teacherKeys.add(row.teacherKey);
     if (row.month !== input.month || !MONTH.test(row.month)) fail("薪资行月份与导出月份不一致。");
-    if (row.currency !== "CNY" && row.currency !== "AUD") fail("薪资币种无效。");
+    if (row.currency !== "CNY" && row.currency !== "AUD" && row.currency !== "NZD") fail("薪资币种无效。");
     if (row.paymentMode !== "payable" && row.paymentMode !== "review_only") fail("付款模式无效。");
     if (input.evidence && row.paymentMode === "payable" && row.sourceHours == null) {
       fail("缺失教务宝老师课时不能生成付款资料。");
@@ -435,6 +454,7 @@ function assertWorkbook(input: PayrollWorkbookExport) {
     optionalText(row.teacherId, "老师 ID");
     optionalText(row.sourceTeacherId, "教务宝老师 ID");
     optionalText(row.bankName, "银行名称");
+    optionalText(row.bankBsb, "BSB");
     optionalText(row.bankAccount, "银行账户");
     optionalText(row.paymentNote, "付款说明");
     optionalText(row.lockedBy, "锁定人");
@@ -621,7 +641,7 @@ function mainSheet(input: PayrollWorkbookExport, year: number, month: number) {
       const hasPayableLines = payroll.paymentMode === "payable" && Boolean(student && !student.evidenceOnly);
       const rates = student ? [...student.rates] : [];
       const rate: CellValue = !hasPayableLines ? null : rates.length === 1 ? rates[0]! : "多个费率";
-      const moneyStyle = payroll.currency === "CNY" ? 12 : 13;
+      const moneyStyle = { CNY: 12, AUD: 13, NZD: 25 }[payroll.currency];
       rows.push([
         studentIndex === 0 ? numberCell(index + 1, pastel) : stringCell(null, pastel),
         studentIndex === 0 ? stringCell(payroll.teacherName, 4) : stringCell(null, 4),
@@ -991,7 +1011,7 @@ function payrollReviewSheet(input: PayrollWorkbookExport) {
     const reviewOnly = payroll.paymentMode === "review_only";
     const sourceHours = payroll.sourceHours ?? null;
     const variance = sourceHours === null ? null : payroll.payrollHours - sourceHours;
-    const moneyStyle = payroll.currency === "CNY" ? 12 : 13;
+    const moneyStyle = { CNY: 12, AUD: 13, NZD: 25 }[payroll.currency];
     rows.push([
       stringCell(input.month), stringCell(payroll.teacherName), stringCell(payroll.section), stringCell(payroll.currency), stringCell(reviewOnly ? "需核对" : payroll.status),
       numberCell(reviewOnly ? 0 : payroll.payrollHours), numberCell(sourceHours), numberCell(reviewOnly ? null : variance),
@@ -1100,7 +1120,7 @@ function stylesXml() {
   const pastelXfs = fills.map((_, index) => `<xf numFmtId="0" fontId="0" fillId="${index + 4}" borderId="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`).join("");
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <numFmts count="2"><numFmt numFmtId="164" formatCode="¥#,##0.00"/><numFmt numFmtId="165" formatCode="A$#,##0.00"/></numFmts>
+  <numFmts count="3"><numFmt numFmtId="164" formatCode="¥#,##0.00"/><numFmt numFmtId="165" formatCode="A$#,##0.00"/><numFmt numFmtId="166" formatCode="&quot;NZ$&quot;#,##0.00"/></numFmts>
   <fonts count="9">
     <font><sz val="12"/><name val="宋体"/><family val="3"/></font>
     <font><b/><sz val="28"/><name val="宋体"/><family val="3"/></font>
@@ -1121,7 +1141,7 @@ function stylesXml() {
   </fills>
   <borders count="2"><border/><border><left style="thin"><color auto="1"/></left><right style="thin"><color auto="1"/></right><top style="thin"><color auto="1"/></top><bottom style="thin"><color auto="1"/></bottom><diagonal/></border></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="25">
+  <cellXfs count="26">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0" fontId="2" fillId="3" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
@@ -1142,6 +1162,7 @@ function stylesXml() {
     <xf numFmtId="0" fontId="4" fillId="0" borderId="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="2" fontId="8" fillId="3" borderId="1" applyFont="1" applyFill="1" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="0" fontId="6" fillId="3" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="166" fontId="0" fillId="0" borderId="1" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
@@ -1178,7 +1199,8 @@ function workbookRelationshipsXml(sheetCount: number) {
 }
 
 function packageParts(input: PayrollWorkbookExport, year: number, month: number): OpenXmlPart[] {
-  const completeSheets = input.exportMode === "hours_complete" ? completeHoursSheets(input, year, month) : null;
+  const completeSheets = input.exportMode === "hours_complete" || input.exportMode === "salary_month"
+    ? completeHoursSheets(input, year, month) : null;
   const sheetNames = completeSheets?.map((sheet) => sheet.name) ?? ["Sheet1", "学生明细", "薪资审核", "消课证据", "排课课时", "数据来源"];
   const hoursOnly = input.exportMode === "hours_only";
   const sheets = completeSheets?.map(worksheetXml) ?? [
@@ -1233,6 +1255,7 @@ export function buildPayrollXlsx(input: PayrollWorkbookExport) {
 
 export function payrollXlsxFilename(month: string, exportMode?: PayrollWorkbookExport["exportMode"]) {
   if (!MONTH.test(month)) fail("导出月份格式无效。");
+  if (exportMode === "salary_month") return `${month.slice(0, 4)}年${month.slice(5)}月教师薪资表.xlsx`;
   if (exportMode === "hours_complete") return `${month.slice(0, 4)}年${month.slice(5)}月教务宝课时表_完整版.xlsx`;
   return `吟领教育-${month}-教务宝课时表.xlsx`;
 }

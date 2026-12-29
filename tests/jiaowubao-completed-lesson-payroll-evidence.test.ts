@@ -61,6 +61,8 @@ test("equal hours cannot preserve payment approval across a source or mapping re
     status: "已锁定",
     bankName: "Old bank",
     bankAccount: "9999",
+    bankBsb: "SYNTHETIC",
+    hourAdjustment: { hours: 0.25, reason: "private change" },
     lockedBy: "Admin",
     lockedAt: "2026-09-01T00:00:00.000Z",
     sourceRevision: `sha256:${"a".repeat(64)}`,
@@ -80,6 +82,8 @@ test("equal hours cannot preserve payment approval across a source or mapping re
   assert.equal(display.amount, 0);
   assert.equal(display.status, "需核对");
   assert.equal(display.bankName, undefined);
+  assert.equal(display.bankBsb, undefined);
+  assert.equal(display.hourAdjustment, undefined);
   assert.equal(display.lockedBy, undefined);
   assert.deepEqual(display.lines, source.lines);
   assert.match(display.paymentNote, /来源或姓名映射版本已更新/);
