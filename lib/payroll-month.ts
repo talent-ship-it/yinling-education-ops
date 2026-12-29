@@ -1,3 +1,44 @@
+import { structurallyEqual } from "./concurrent-payload-merge";
+import { fetchJsonWithTimeout, type SharedStateFetch } from "./shared-state-recovery";
+
+/** All payroll edits, locks and undos share one explicit save queue. */
+export function createPayrollWriteGuard() {
+  let state: "ready" | "saving" | "failed" = "ready";
+  return {
+    ready: () => state === "ready",
+    async commit<T>(save: () => Promise<T>) {
+      if (state === "saving") throw new Error("薪资正在保存，请稍后重试。");
+      state = "saving";
+      try {
+        const receipt = await save();
+        state = "ready";
+        return receipt;
+      } catch (error) {
+        state = "failed";
+        throw error;
+      }
+    },
+  };
+}
+
+/** A 409 can advance the version while retaining an uncommitted local lock. */
+export async function loadCommittedPayrollForExport<T>(
+  fetchImpl: SharedStateFetch,
+  version: number,
+  reviewed: readonly T[],
+): Promise<readonly T[]> {
+  const { response, body } = await fetchJsonWithTimeout<{ rows?: unknown }>(
+    fetchImpl, "/api/app-state?entities=payroll", { cache: "no-store" },
+  );
+  const rows = body?.rows;
+  const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
+  if (!response.ok || row?.entity !== "payroll" || !Number.isSafeInteger(version) || version < 1
+    || row.version !== version || !Array.isArray(row.payload) || !structurallyEqual(row.payload, reviewed)) {
+    throw new Error("薪资记录与服务器已保存的版本不一致，请刷新后重新核对。");
+  }
+  return row.payload;
+}
+
 export function previousMelbournePayrollMonth(now: Date) {
   const parts = new Intl.DateTimeFormat("en-AU", {
     timeZone: "Australia/Melbourne",

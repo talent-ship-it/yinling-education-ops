@@ -2,7 +2,46 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, previousMelbournePayrollMonth } from "../lib/payroll-month";
+import { mergeConcurrentPayload } from "../lib/concurrent-payload-merge";
+import { canPollAbsentPayrollMonth, createPayrollWriteGuard, loadCommittedPayrollForExport, createPayrollAbsentMonthWake, previousMelbournePayrollMonth } from "../lib/payroll-month";
+
+test("a local lock merged after a 409 cannot enter the salary workbook at the server version", async () => {
+  const first = { id: "A", status: "需核对", amount: 40, bankAccount: "synthetic" };
+  const second = { id: "B", status: "需核对", amount: 80, bankAccount: "synthetic" };
+  const baseline = [first, second];
+  const saved = [first, { ...second, paymentNote: "other tab" }];
+  const merged = mergeConcurrentPayload(baseline, [{ ...first, status: "已锁定" }, second], saved);
+  assert.equal(merged.conflicts, 0);
+  assert.equal(merged.value[0].status, "已锁定");
+  const row = { entity: "payroll", version: 4, payload: saved };
+  const read = async (url: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(url, "/api/app-state?entities=payroll");
+    assert.equal(init?.cache, "no-store");
+    return Response.json({ rows: [row] });
+  };
+  await assert.rejects(loadCommittedPayrollForExport(read, 4, merged.value), /薪资/);
+  await assert.rejects(loadCommittedPayrollForExport(read, 3, saved), /薪资/);
+  await assert.rejects(loadCommittedPayrollForExport(read, 4, [{ ...first, bankAccount: "other" }, saved[1]]), /薪资/);
+  for (const rows of [[], [row, row], [{ ...row, entity: "students" }], [{ ...row, payload: null }]]) {
+    await assert.rejects(loadCommittedPayrollForExport(async () => Response.json({ rows }), 4, saved), /薪资/);
+  }
+  await assert.rejects(loadCommittedPayrollForExport(async () => Response.json({ rows: [row] }, { status: 403 }), 4, saved), /薪资/);
+  const confirmed = await loadCommittedPayrollForExport(read, 4, saved);
+  assert.deepEqual(confirmed, saved);
+  assert.notEqual(confirmed[0], saved[0]);
+});
+
+test("payroll writes block export while saving and after conflict until a successful retry", async () => {
+  const guard = createPayrollWriteGuard();
+  assert.equal(guard.ready(), true);
+  const conflict = guard.commit(async () => { throw new Error("409"); });
+  assert.equal(guard.ready(), false);
+  await assert.rejects(guard.commit(async () => "duplicate"), /保存/);
+  await assert.rejects(conflict, /409/);
+  assert.equal(guard.ready(), false);
+  assert.equal(await guard.commit(async () => "saved"), "saved");
+  assert.equal(guard.ready(), true);
+});
 
 test("defaults to the previous Melbourne calendar month across UTC and year boundaries", () => {
   assert.equal(previousMelbournePayrollMonth(new Date("2026-09-30T13:59:00.000Z")), "2026-08");

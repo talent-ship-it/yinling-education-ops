@@ -108,7 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow } from "@/lib/payroll-export";
-import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, previousMelbournePayrollMonth } from "@/lib/payroll-month";
+import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, previousMelbournePayrollMonth } from "@/lib/payroll-month";
 import { undoPayrollLocks, type PayrollLockReceipt } from "@/lib/payroll-lock-undo";
 import {
   currentJiaowubaoPayrollExportEvidence,
@@ -1661,8 +1661,12 @@ function useSharedState<T>(
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    valueRef.current = next;
-    setValue(next);
+    // Payroll has explicit saves only. A local lock must never look like a server receipt.
+    const optimistic = entity !== "payroll";
+    if (optimistic) {
+      valueRef.current = next;
+      setValue(next);
+    }
 
     let sentCommittedBaseline: SharedStateRow<T> | null = null;
     const queued = queueRef.current.then(async () => {
@@ -1688,6 +1692,11 @@ function useSharedState<T>(
       const { response, body: receivedBody } = received;
       const body = receivedBody ?? {};
 
+      if (!optimistic && response.status === 409) {
+        if (body.current && !body.accessChanged) applyRemote(body.current as RemoteStateRow<T>);
+        onSync("conflict", "薪资保存冲突，请刷新后重新核对。");
+        throw Object.assign(new Error(body.error || "薪资保存冲突"), { sharedKnownConflict: true });
+      }
       if (response.status === 409 && body.current) {
         const current = body.current as RemoteStateRow<T>;
         if (body.accessChanged || current.version <= versionRef.current) {
@@ -1744,6 +1753,10 @@ function useSharedState<T>(
         (conflict as Error & { sharedKnownConflict?: boolean }).sharedKnownConflict = true;
         onSync("conflict", `${entity} 收到过期保存回执，当前权威版本未被覆盖，请刷新后重试`);
         throw conflict;
+      }
+      if (!optimistic) {
+        applyRemote(row);
+        return row;
       }
       const localAfterSubmit = valueRef.current;
       const hasNewerLocalChanges = JSON.stringify(localAfterSubmit) !== payloadSerialized;
@@ -1815,7 +1828,7 @@ function useSharedState<T>(
     // the original promise to the caller for an authoritative success/error.
     queueRef.current = queued.then(() => undefined, () => undefined);
     return queued;
-  }, [actor, entity, onSync, readOnly, scopeVersionsKey]);
+  }, [actor, applyRemote, entity, onSync, readOnly, scopeVersionsKey]);
 
   return [value, setValue, { version, applyRemote, getCurrentVersion, getCurrentValue, mutateAndCommit }] as const;
 }
@@ -1961,10 +1974,14 @@ function confirmedJiaowubaoPay(row: PayrollRow, sourceHours: number | null) {
   return row.rateRange.length === 1 && rate > 0 && settled?.amount === row.amount;
 }
 
-async function payrollVersionMatches(version: number) {
-  const { response, body } = await fetchJsonWithTimeout(fetch, "/api/app-state?mode=versions", { cache: "no-store" });
-  return response.ok && Array.isArray(body?.versions)
-    && body.versions.some((v: RemoteStateRow) => v.entity === "payroll" && v.version === version);
+function committedSalaryRow(display: PayrollDisplayRow, saved: readonly PayrollRow[]): PayrollDisplayRow {
+  const { sourceIndex, viewKey } = display;
+  if (sourceIndex === null || display.paymentReviewOnly) return { ...display, paymentReviewOnly: true };
+  const row = saved[sourceIndex];
+  if (!row || row.id !== display.id || row.teacherId !== display.teacherId || row.month !== display.month) {
+    throw new Error("教师薪资记录已变化，请刷新后重新核对。");
+  }
+  return { ...row, sourceIndex, viewKey };
 }
 
 function payrollBsb(data: FormData, currency: PayrollRow["currency"]) {
@@ -2832,7 +2849,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const [lpItems, , lpShared] = useSharedState("lpItems", defaults.defaultLpItems, versionFor("lpItems"), currentOperator, reportSharedSync);
   const [operations, setOperations, operationsShared] = useSharedState("operations", defaults.defaultOperations, versionFor("operations"), currentOperator, reportSharedSync);
   const [renewals, , renewalsShared] = useSharedState("renewals", defaults.defaultRenewals, versionFor("renewals"), currentOperator, reportSharedSync);
-  const [payrollState, , payrollShared] = useSharedState("payroll", defaults.defaultPayroll, versionFor("payroll"), currentOperator, reportSharedSync);
+  const [payrollState, , payrollShared] = useSharedState("payroll", defaults.defaultPayroll, versionFor("payroll"), currentOperator, reportSharedSync, false, undefined, false);
+  const [payrollWrites] = useState(createPayrollWriteGuard);
   const payroll = useMemo(
     () => payrollState.filter((row): row is PayrollRow => !("kind" in row)),
     [payrollState],
@@ -2845,15 +2863,15 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const getCurrentPayrollState = payrollShared.getCurrentValue;
   const getCurrentPayrollVersion = payrollShared.getCurrentVersion;
   const mutatePayrollAndCommit = useCallback((desired: SharedStateDesired<PayrollRow[]>) => (
-    commitPayroll((current) => {
+    payrollWrites.commit(() => commitPayroll((current) => {
       const currentSummaryRows = current.filter((row): row is PayrollRow => !("kind" in row));
       const currentLedgerRows = current.filter((row): row is TeacherPayrollLedgerRow => "kind" in row);
       const nextSummaryRows = typeof desired === "function"
         ? (desired as (current: PayrollRow[]) => PayrollRow[])(currentSummaryRows)
         : desired;
       return [...nextSummaryRows, ...currentLedgerRows];
-    })
-  ), [commitPayroll]);
+    }))
+  ), [commitPayroll, payrollWrites]);
   const [messages, , messagesShared] = useSharedState("messages", defaults.defaultMessages, versionFor("messages"), currentOperator, reportSharedSync);
   const [files, , filesShared] = useSharedState("files", defaults.defaultFiles, versionFor("files"), currentOperator, reportSharedSync);
   const [audit, setAudit, auditShared] = useSharedState("audit", defaults.defaultAudit, versionFor("audit"), currentOperator, reportSharedSync, true);
@@ -10227,21 +10245,29 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       hours_complete: { allowed: canExportCurrentPayroll, audit: "导出月度课时 XLSX" },
       salary_month: { allowed: canExportSalary, audit: "导出教师工资表" },
     };
-    const confirmExportVersion = async (mode: keyof typeof exportsByMode, version: number) => {
-      if (mode === "salary_month" && !await payrollVersionMatches(version)) {
-        throw new Error("工资版本已更新");
+    const loadSalarySummaries = async (salaryExport: boolean, payrollVersionAtStart: number) => {
+      if (!salaryExport) return null;
+      const saved = await loadCommittedPayrollForExport(fetch, payrollVersionAtStart, payrollState);
+      return saved.filter((item): item is PayrollRow => !("kind" in item));
+    };
+    const reviewedPayrollFeed = (mode: keyof typeof exportsByMode) => {
+      if (!exportsByMode[mode].allowed || !jiaowubaoCompletedLessonFeed) {
+        notify("该月份的教务宝双源资料尚未完整读取，不能导出完整版。");
+        return null;
       }
+      if (mode === "salary_month" && !payrollWrites.ready()) {
+        notify("薪资尚未保存或存在冲突，请等待保存成功，或刷新后重新核对再导出。");
+        return null;
+      }
+      return jiaowubaoCompletedLessonFeed;
     };
     const exportCurrentPayroll = async (mode: "hours_complete" | "salary_month" = "hours_complete") => {
-      const salaryExport = mode === "salary_month";
-      const { allowed, audit } = exportsByMode[mode];
       if (jiaowubaoCompletedLessonExportRunRef.current) return;
-      if (!allowed || !jiaowubaoCompletedLessonFeed) {
-        notify("该月份的教务宝双源资料尚未完整读取，不能导出完整版。");
-        return;
-      }
+      const reviewedFeed = reviewedPayrollFeed(mode);
+      if (!reviewedFeed) return;
+      const salaryExport = mode === "salary_month";
+      const { audit } = exportsByMode[mode];
       const month = activePayrollMonth;
-      const reviewedFeed = jiaowubaoCompletedLessonFeed;
       const renderedPayrollPayload = JSON.stringify(payrollState);
       const payrollPayloadAtStart = JSON.stringify(getCurrentPayrollState());
       const payrollVersionAtStart = getCurrentPayrollVersion();
@@ -10252,16 +10278,18 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       const payrollSnapshotStillCurrent = () => (
         getCurrentPayrollVersion() === payrollVersionAtStart
         && JSON.stringify(getCurrentPayrollState()) === payrollPayloadAtStart
+        && (!salaryExport || payrollWrites.ready())
       );
       jiaowubaoCompletedLessonExportRunRef.current = true;
       setJiaowubaoCompletedLessonExporting(true);
       try {
         let freshFeed: JiaowubaoCompletedLessonFeed;
+        let committed: PayrollRow[] | null = null;
         let downloadPayrollExcel: typeof import("@/lib/payroll-export").downloadPayrollExcel;
         try {
           ({ downloadPayrollExcel } = await import("@/lib/payroll-export"));
           freshFeed = await loadAllJiaowubaoCompletedLessonPages({ month });
-          await confirmExportVersion(mode, payrollVersionAtStart);
+          committed = await loadSalarySummaries(salaryExport, payrollVersionAtStart);
         } catch {
           notify("导出前无法读取最新教务宝双源资料或薪资版本已更新，请刷新后重试。");
           return;
@@ -10285,7 +10313,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         try {
           const unmatchedSourceRows = unmatchedJiaowubaoPayrollExportRows;
           const exportRows: PayrollExportRow[] = [
-            ...monthPayroll.map((row): PayrollExportRow => {
+            ...monthPayroll.map((display): PayrollExportRow => {
+              const row = committed ? committedSalaryRow(display, committed) : display;
               const source = jiaowubaoCompletedLessonEvidenceByTeacherMonth.get(
                 payrollTeacherMonthKey(row.teacherId, row.month),
               );

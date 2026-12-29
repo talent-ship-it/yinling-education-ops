@@ -4,6 +4,17 @@ import test from "node:test";
 
 const clientPath = new URL("../app/operations-client.tsx", import.meta.url);
 
+test("salary export uses committed summaries and blocks an unresolved write before download", async () => {
+  const source = await readFile(clientPath, "utf8");
+  const exportPath = source.slice(source.indexOf("const exportCurrentPayroll = async"), source.indexOf("downloadPayrollExcel({"));
+  assert.ok(source.includes("payrollWrites.commit(() => commitPayroll("));
+  assert.ok(source.includes("loadCommittedPayrollForExport(fetch, payrollVersionAtStart, payrollState)"));
+  assert.ok(exportPath.includes("committed = await loadSalarySummaries(salaryExport, payrollVersionAtStart)"));
+  assert.ok(exportPath.includes("payrollWrites.ready()"));
+  assert.ok(exportPath.includes("committedSalaryRow("));
+  assert.ok(!source.includes("payrollVersionMatches("));
+});
+
 test("payroll rows use occurrence-safe display keys and source-indexed mutations", async () => {
   const source = await readFile(clientPath, "utf8");
 
