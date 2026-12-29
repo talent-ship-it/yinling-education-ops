@@ -6,7 +6,7 @@ import { createStoredOpenXmlZip, type OpenXmlPart } from "@/lib/openxml-xlsx";
 import { isJiaowubaoCompletedLessonUnknownBranchId, jiaowubaoCompletedLessonBranchDisplay } from "@/lib/jiaowubao-completed-lesson-branch";
 import type { JiaowubaoHourIssue } from "@/lib/jiaowubao-hour-evidence";
 import { snapshotJiaowubaoHour, snapshotJiaowubaoOptionalHour } from "@/lib/jiaowubao-hour-evidence";
-import { jiaowubaoCompletedLessonTeacherIdentityKey } from "@/lib/jiaowubao-completed-lesson-reconciliation";
+import { jiaowubaoCompletedLessonTeacherIdentityKey, type JiaowubaoCourseIds } from "@/lib/jiaowubao-completed-lesson-reconciliation";
 import { isJiaowubaoSharedTrialAccountLabel } from "@/lib/trial-operations";
 
 export const PAYROLL_XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -62,7 +62,7 @@ export type PayrollExportRow = Readonly<{
   lines: readonly PayrollExportLine[];
 }>;
 
-export type PayrollExportLessonEvidence = Readonly<{
+export type PayrollExportLessonEvidence = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   branchId: string;
   calendarId: string;
@@ -84,7 +84,7 @@ export type PayrollExportLessonEvidence = Readonly<{
   teachers: readonly PayrollExportTeacherLink[];
 }>;
 
-export type PayrollExportScheduleEvidence = Readonly<{
+export type PayrollExportScheduleEvidence = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   calendarId: string;
   lessonDate: string;

@@ -309,6 +309,24 @@ test("salary month requires branch verification for historical evidence even on 
   assert.doesNotMatch(JSON.stringify(hoursOnly), /North|PRIVATE|补课确认|43\.75/u);
 });
 
+test("a disputed role blocks a reviewed salary by its source ID without reassigning its hours", async () => {
+  const input = salaryInput();
+  const base = input.evidence!;
+  const disputed = { ...teacher, teacherId: null, teacherName: null, teacherMatch: "ambiguous", sourceTeacherName: "Other" };
+  const mixed = workbook({ ...base, lessons: [
+    ...base.lessons.map((item) => ({ ...item, branchId: "~" })),
+    { ...base.lessons[0], sourceKey: "lesson-2", calendarId: "cal-2", teachers: [disputed] },
+  ], schedules: [...base.schedules, { ...base.schedules[0], sourceKey: "schedule-2", calendarId: "cal-2",
+    teachers: [{ ...disputed, sourceTeacherHours: 3 }] }] });
+  const branchReview = { teacherId: teacher.teacherId, month: input.month, branch: "North", reviewedBy: "admin",
+    reviewedAt: "2026-10-02T00:00:00.000Z", sourceRevision: base.revision!, sourceProjectionRevision: base.projectionRevision! };
+  const salary = { ...mixed, exportMode: "salary_month" as const };
+  assert.throws(() => buildPayrollXlsx({ ...salary, rows: [{ ...input.rows[0], branchReview }, mixed.rows[1]] }), /分校/);
+  const pending = await sheets(salary);
+  assert.doesNotMatch(JSON.stringify(pending), /PRIVATE|补课确认|43\.75/u);
+  assert.match(JSON.stringify(pending), /老师身份待核对/u);
+});
+
 test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
   const input = salaryInput();
   const row = input.rows[0];

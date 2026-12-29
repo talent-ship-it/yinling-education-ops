@@ -63,6 +63,33 @@ function indexEvents(items: readonly Lesson[], events: readonly Schedule[]) {
   return groups.values();
 }
 
+function teachersBySource(rows: readonly (Lesson | Schedule)[]) {
+  const bySource = new Map<string, Set<string>>();
+  for (const row of rows) {
+    for (const role of row.teachers) {
+      if (!role.sourceTeacherId || !role.teacherId) continue;
+      const ids = bySource.get(role.sourceTeacherId) ?? new Set<string>();
+      ids.add(role.teacherId);
+      bySource.set(role.sourceTeacherId, ids);
+    }
+  }
+  return bySource;
+}
+
+function groupTeachers(group: Group, bySource: ReadonlyMap<string, ReadonlySet<string>>) {
+  const roles = [...group.members, ...group.schedules].flatMap((row) => row.teachers);
+  const ids = new Set<string>();
+  let conflict = false;
+  for (const role of roles) {
+    if (role.teacherId) ids.add(role.teacherId);
+    const linked = role.sourceTeacherId && bySource.get(role.sourceTeacherId);
+    if (!linked || (role.teacherId && linked.size === 1)) continue;
+    conflict = true;
+    for (const id of linked) ids.add(id);
+  }
+  return { ids, conflict };
+}
+
 function collectCredit(draft: Draft, group: Group, id: string, valid: boolean, historical: boolean) {
   const hours = group.schedules[0]?.teachers.find((role) => role.teacherId === id)?.sourceTeacherHours;
   if (!valid || hours == null) {
@@ -80,12 +107,12 @@ export function payrollBranchDrafts(items: readonly Lesson[], events: readonly S
   const drafts = new Map<string, Draft>();
   if (!items.some((m) => unknownBranch(m.branchId))) return drafts;
   const affected = new Set<string>();
+  const bySource = teachersBySource([...items, ...events]);
   for (const group of indexEvents(items, events)) {
     const historical = group.members.some((m) => unknownBranch(m.branchId));
-    const valid = eligible(group, historical);
-    const ids = new Set([...group.members, ...group.schedules].flatMap((row) => row.teachers.map((t) => t.teacherId)));
+    const { ids, conflict } = groupTeachers(group, bySource);
+    const valid = !conflict && eligible(group, historical);
     for (const id of ids) {
-      if (!id) continue;
       if (historical) affected.add(id);
       const draft = drafts.get(id) ?? { sourceHours: 0, trialSourceHours: 0, sourceLessonCount: 0, candidates: 0, excluded: 0, keys: new Set<string>() };
       drafts.set(id, draft);
@@ -104,7 +131,8 @@ export function payrollTeachers(input: {
   const drafts = payrollBranchDrafts(input.items, input.scheduleEvents);
   return input.teachers.map((teacher) => {
     const draft = teacher.teacherId && drafts.get(teacher.teacherId);
-    if (!draft || !draft.candidates) return teacher;
+    if (!draft) return teacher;
+    if (!draft.candidates) return { ...teacher, unresolvedLessonCount: Math.max(teacher.unresolvedLessonCount, draft.excluded) };
     return { ...teacher, branchDraft: draft, sourceHours: draft.sourceHours, trialSourceHours: draft.trialSourceHours,
       sourceLessonCount: draft.sourceLessonCount, unresolvedLessonCount: 0, unresolvedTrialLessonCount: 0,
       studentLineCount: draft.keys.size, missingStudentDisplayNameCount: 0 };

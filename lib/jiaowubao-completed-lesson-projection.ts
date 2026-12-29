@@ -8,6 +8,7 @@ import {
   reconcileJiaowubaoCompletedLessonEvidence,
   type JiaowubaoCompletedLessonMatch,
   type JiaowubaoCompletedLessonReconciliation,
+  type JiaowubaoCourseIds,
   type JiaowubaoCompletedScheduleEventEvidence,
   type JiaowubaoCompletedScheduleTeacherEvidence,
 } from "@/lib/jiaowubao-completed-lesson-reconciliation";
@@ -35,7 +36,7 @@ export type JiaowubaoCompletedLessonProjectionTeacher = Readonly<{
   teacherMatch: MatchStrategy;
 }>;
 
-export type JiaowubaoCompletedLessonProjectionItem = Readonly<{
+export type JiaowubaoCompletedLessonProjectionItem = JiaowubaoCourseIds & Readonly<{
   sourceKey: string;
   branchId: string;
   calendarId: string;
@@ -274,7 +275,9 @@ export function projectJiaowubaoCompletedLessonRecords(input: Readonly<{
       isTrial: recordValue.isTrial,
       attendanceCode: recordValue.attendanceCode,
       attendanceTitle: recordValue.attendanceTitle,
+      courseId: recordValue.courseId,
       courseTitle: recordValue.courseTitle,
+      teamId: recordValue.teamId,
       teamTitle: recordValue.teamTitle,
       studentId: student.id,
       studentName: student.name,
@@ -288,7 +291,9 @@ export function projectJiaowubaoCompletedLessonRecords(input: Readonly<{
     calendarId: recordValue.calendarId,
     lessonDate: recordValue.lessonDate,
     timeTitle: recordValue.timeTitle,
+    courseId: recordValue.courseId,
     courseTitle: recordValue.courseTitle,
+    teamId: recordValue.teamId,
     teamTitle: recordValue.teamTitle,
     teachers: Object.freeze(recordValue.teachers.map((sourceTeacher) => {
       const teacher = resolveEntity({ sourceId: sourceTeacher.id, sourceName: sourceTeacher.name, lookup: teacherLookup });

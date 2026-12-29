@@ -128,10 +128,10 @@ const PAGE_FIELDS = new Set([
 ]);
 const LESSON_FIELDS = new Set([
   "sourceKey", "branchId", "calendarId", "memberId", "memberName", "lessonDate", "timeTitle", "hours", "hoursIssue", "isTrial",
-  "attendanceCode", "attendanceTitle", "courseTitle", "teamTitle", "studentId", "studentName", "displayStudentName", "studentMatch", "teachers",
+  "attendanceCode", "attendanceTitle", "courseId", "courseTitle", "teamId", "teamTitle", "studentId", "studentName", "displayStudentName", "studentMatch", "teachers",
 ]);
 const SCHEDULE_FIELDS = new Set([
-  "sourceKey", "calendarId", "lessonDate", "timeTitle", "courseTitle", "teamTitle", "teachers",
+  "sourceKey", "calendarId", "lessonDate", "timeTitle", "courseId", "courseTitle", "teamId", "teamTitle", "teachers",
 ]);
 const TEACHER_FIELDS = new Set([
   "role", "sourceTeacherId", "sourceTeacherName", "teacherId", "teacherName", "teacherMatch",
@@ -269,6 +269,15 @@ function teacherArray(value: unknown, schedule: boolean) {
   return Object.freeze(parsed);
 }
 
+function eventCourse(item: Record<string, unknown>) {
+  return {
+    courseId: id(item.courseId ?? null, "courseId"),
+    courseTitle: text(item.courseTitle, "courseTitle"),
+    teamId: id(item.teamId ?? null, "teamId"),
+    teamTitle: text(item.teamTitle, "teamTitle"),
+  };
+}
+
 function lessonItem(value: unknown): JiaowubaoCompletedLessonFeedItem {
   const item = object(value);
   if (!item) throw new Error("教务宝已消课明细格式无效。");
@@ -287,8 +296,7 @@ function lessonItem(value: unknown): JiaowubaoCompletedLessonFeedItem {
     isTrial: item.isTrial,
     attendanceCode: nullableInteger(item.attendanceCode, "attendanceCode", -1, 99),
     attendanceTitle: text(item.attendanceTitle, "attendanceTitle", 80),
-    courseTitle: text(item.courseTitle, "courseTitle"),
-    teamTitle: text(item.teamTitle, "teamTitle"),
+    ...eventCourse(item),
     studentId: id(item.studentId, "studentId"),
     studentName: text(item.studentName, "studentName"),
     displayStudentName: text(item.displayStudentName, "displayStudentName"),
@@ -312,8 +320,7 @@ function scheduleItem(value: unknown): JiaowubaoCompletedScheduleFeedEvent {
     calendarId: sourceComponent(item.calendarId, "calendarId"),
     lessonDate: exactDate(item.lessonDate, "lessonDate"),
     timeTitle: text(item.timeTitle, "timeTitle", 80),
-    courseTitle: text(item.courseTitle, "courseTitle"),
-    teamTitle: text(item.teamTitle, "teamTitle"),
+    ...eventCourse(item),
     teachers: teacherArray(item.teachers, true),
   };
   if (!sourceKey || sourceKey !== `jwb-open-api:schedule:${parsed.calendarId}`) throw new Error("schedule sourceKey 格式无效。");

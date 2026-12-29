@@ -123,15 +123,10 @@ function indexLessons(lessons: readonly Lesson[], month: string) {
   return result;
 }
 
-function contradictoryLearners(lessons: readonly Lesson[]) {
-  return (["lessonDate", "timeTitle", "courseTitle", "teamTitle"] as const).some((field) =>
-    new Set(lessons.map((lesson) => lesson[field]).filter((value) => value !== null)).size > 1);
-}
-
 function associationIssue(schedule: PayrollExportScheduleEvidence, lessons: readonly Lesson[], duplicateCalendar: boolean) {
   if (!lessons.length) return "缺少学生消课记录，关联待核对";
   if (duplicateCalendar || new Set(lessons.map((lesson) => lesson.branchId)).size !== 1) return "课节编号或分校关联冲突待核对";
-  if (contradictoryLearners(lessons) || !scheduleMatchesGroup(schedule, lessons)) return "双源课节资料冲突待核对";
+  if (!scheduleMatchesGroup(schedule, lessons)) return "双源课节资料冲突待核对";
   return null;
 }
 

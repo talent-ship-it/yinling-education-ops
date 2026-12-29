@@ -92,6 +92,21 @@ function completeEvidence() {
   });
 }
 
+test("participant and schedule pages retain source IDs and flag conflicting identifiers", () => {
+  const lesson = { ...lessonFeed(), items: [{ ...lessonFeed().items[0], courseId: "10", teamId: "11" }] };
+  const schedule = { ...scheduleFeed(), items: [{ ...scheduleFeed().items[0], courseId: "10", teamId: "12" }] };
+  const result = completeJiaowubaoCompletedMonthEvidencePages({
+    lessonPages: [parseJiaowubaoCompletedMonthEvidencePage(lesson)],
+    schedulePages: [parseJiaowubaoCompletedMonthEvidencePage(schedule)],
+  });
+  assert.deepEqual([result.items[0].courseId, result.items[0].teamId], ["10", "11"]);
+  assert.deepEqual([result.scheduleEvents[0].courseId, result.scheduleEvents[0].teamId], ["10", "12"]);
+  assert.equal(result.teachers[0].sourceHours, null);
+  for (const page of [lesson, schedule]) {
+    assert.throws(() => parseJiaowubaoCompletedMonthEvidencePage({ ...page, items: [{ ...page.items[0], courseId: {} }] }));
+  }
+});
+
 test("parses revision-pinned participant and schedule pages before completing a month", () => {
   const parsed = completeEvidence();
   assert.equal(parsed.state, "complete");
