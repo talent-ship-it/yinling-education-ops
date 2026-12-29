@@ -51,6 +51,19 @@ test("the server payroll precheck accepts a complete, reconciled source row", ()
   assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(summaryRow(projected), projected));
 });
 
+test("server projection rejects replacing raw hours and offsetting the change with an adjustment", () => {
+  const projected = projection({ hours: 2 }, { teacher_hour: 2 });
+  const original = summaryRow(projected);
+  assert.equal(original.sourceHours, 2);
+  const changedLines = original.lines.map((line) => ({ ...line, hours: 3 }));
+  const adjusted = { ...original, hourAdjustment: { hours: -1, reason: "核对" } };
+  assertJiaowubaoPayrollProjectedSummary(adjusted, projected);
+  for (const changed of [{ sourceHours: 3 }, { lines: changedLines }, { sourceHours: 3, lines: changedLines }]) {
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...adjusted, ...changed }, projected),
+      /jiaowubao_payroll_source_unverified/u);
+  }
+});
+
 test("the server payroll precheck rejects conflicting ID and name teacher proofs", () => {
   const rows = structuredClone(stateRows);
   rows[1].payload.push({ id: "T2", name: "Tutor Two" });

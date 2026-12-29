@@ -17,11 +17,26 @@ test("payroll rows use occurrence-safe display keys and source-indexed mutations
   assert.doesNotMatch(source, /selectedPayrollId|setSelectedPayrollId/);
 });
 
+test("editing a refreshed source requires an explicit adjustment decision", async () => {
+  const source = await readFile(clientPath, "utf8");
+  assert.match(source, /hourAdjustment: persisted\.hourAdjustment,/);
+  assert.match(source, /adjustmentNeedsReview: !jiaowubaoPayrollSourceVersionIsCurrent/);
+  assert.match(source, /name="adjustmentDecision"[^>]+required/);
+  assert.match(source, /payrollDraft\.hourAdjustment\.reason/);
+  assert.match(source, /hourAdjustmentReview: review/);
+});
+
 test("payroll export and locking fail closed on stale or missing current JWB evidence", async () => {
   const source = await readFile(clientPath, "utf8");
 
   assert.match(source, /const \[jiaowubaoCompletedLessonExporting, setJiaowubaoCompletedLessonExporting\] = useState\(false\)/);
-  assert.match(source, /const exportCurrentPayroll = async \(\) => \{/);
+  assert.match(source, /const exportCurrentPayroll = async \(mode: "hours_complete" \| "salary_month"/);
+  assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month"\)/);
+  assert.match(source, /salaryExport && salaryNeedsReview\(row\)/);
+  assert.match(source, /function salaryNeedsReview[\s\S]*row\.status !== "已锁定"/);
+  assert.match(source, /hourAdjustment: paymentMode === "review_only" \? undefined : row\.hourAdjustment/);
+  assert.match(source, /name="hourDelta"/);
+  assert.match(source, /name="adjustmentReason"/);
   assert.match(source, /freshFeed = await loadAllJiaowubaoCompletedLessonPages\(\{ month \}\)/);
   assert.match(source, /jiaowubaoCompletedMonthEvidenceMatchesExportVersion\(\{[\s\S]*current: reviewedFeed,[\s\S]*fresh: freshFeed,[\s\S]*month,[\s\S]*\}\)/);
   assert.match(source, /setJiaowubaoCompletedLessonFeed\(freshFeed\);[\s\S]*return;/);
@@ -42,8 +57,8 @@ test("payroll export and locking fail closed on stale or missing current JWB evi
 test("payroll export pins live payroll state and separates source-read from workbook failures", async () => {
   const source = await readFile(clientPath, "utf8");
   const exportPath = source.slice(
-    source.indexOf("const exportCurrentPayroll = async () =>"),
-    source.indexOf("return (", source.indexOf("const exportCurrentPayroll = async () =>")),
+    source.indexOf("const exportCurrentPayroll = async (mode:"),
+    source.indexOf("return (", source.indexOf("const exportCurrentPayroll = async (mode:")),
   );
 
   assert.match(exportPath, /const renderedPayrollPayload = JSON\.stringify\(payrollState\)/);
@@ -64,7 +79,7 @@ test("payroll locking revalidates fresh JWB and the exact raw row after confirma
   const source = await readFile(clientPath, "utf8");
   const lockPath = source.slice(
     source.indexOf("const revalidateJiaowubaoPayrollLock = async"),
-    source.indexOf("const exportCurrentPayroll = async () =>"),
+    source.indexOf("const exportCurrentPayroll = async (mode:"),
   );
 
   assert.match(lockPath, /freshFeed = await loadAllJiaowubaoCompletedLessonPages\(\{ month: activePayrollMonth \}\)/);

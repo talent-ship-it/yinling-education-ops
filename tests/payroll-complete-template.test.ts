@@ -261,3 +261,63 @@ test("partial months export the same four sheets with exact cutoff and blank sal
   assert.throws(() => buildPayrollXlsx({ ...input, exportMode: undefined }), /月中/u);
   assert.throws(() => buildPayrollXlsx(workbook({ ...evidence, dataThrough: "2026-09-14" })), /截止/u);
 });
+
+function salaryInput(): PayrollWorkbookExport {
+  const evidence = fixture();
+  const second = { ...evidence.lessons[0], sourceKey: "second", memberId: "m2", studentId: "s2", displayStudentName: "Learner Two" };
+  const input = workbook({ ...evidence, lessons: [...evidence.lessons, second] });
+  const row = { ...input.rows[0], currency: "NZD" as const, paymentMode: "payable" as const, status: "已锁定",
+    sourceHours: 1, payrollHours: 1.25, hourlyRate: 35, amount: 43.75, hourAdjustment: { hours: 0.25, reason: "补课确认" },
+    lockedBy: "approver", lockedAt: "2026-10-02T00:03:00Z" };
+  return { ...input, exportMode: "salary_month", rows: [row] };
+}
+
+test("salary month uses teacher role hours once, includes the correction, and preserves the private hours-only export", async () => {
+  const input = salaryInput();
+  const result = await sheets(input);
+  assert.equal(payrollXlsxFilename(input.month, input.exportMode), "2026年09月教师薪资表.xlsx");
+  const rows = result[0].rows;
+  const teacher = rows.find((r) => r[1] === "Teacher One")!;
+  assert.deepEqual(String(teacher[2]).split("、").sort(), ["Learner One", "Learner Two"]);
+  assert.deepEqual(teacher.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
+  assert.equal(teacher[11], "PRIVATE ACCOUNT");
+  assert.equal(rows.find((r) => r[2] === "计薪课时调整")?.[5], 8.75);
+  assert.equal(rows.find((r) => r[0] === "新西兰小计（NZD）")?.[7], 43.75);
+  const hoursOnly = await sheets({ ...input, exportMode: "hours_complete" });
+  assert.doesNotMatch(JSON.stringify(hoursOnly), /PRIVATE|补课确认|43\.75/u);
+});
+
+test("salary month withholds unapproved details, rejects incomplete sources and mismatched totals", async () => {
+  const input = salaryInput();
+  const row = input.rows[0];
+  for (const status of ["需核对", "可审核"]) {
+    const result = await sheets({ ...input, rows: [{ ...row, status, paymentMode: "review_only" }] });
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|补课确认|43\.75/u);
+    assert.match(JSON.stringify(result[0]), /待核对/);
+  }
+  assert.throws(() => buildPayrollXlsx({ ...input, rows: [{ ...row, amount: 35 }] }));
+  assert.throws(() => buildPayrollXlsx({ ...input, rows: [{ ...row, status: "需核对" }] }));
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence: { ...input.evidence!, dataThrough: "2026-09-20", provisional: true } }));
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence: { ...input.evidence!, projectionRevision: null } }));
+});
+
+test("salary separates currencies, preserves text and includes pending hours without making them payable", async () => {
+  const input = salaryInput();
+  const teacher = input.rows[0];
+  const row = { ...teacher, currency: "AUD" as const, bankBsb: "001234", bankAccount: "=text",
+    hourlyRate: 10.01, hourAdjustment: { hours: -0.5, reason: "=adjustment" }, payrollHours: 0.5, amount: 5.01 };
+  const first = async (item: typeof row) => (await sheets({ ...input, rows: [item] }))[0].rows;
+  const rows = await first(row);
+  const pay = rows.find((r) => r[1] === "Teacher One")!;
+  assert.deepEqual(pay.slice(6, 8), [0.5, 5.01]);
+  assert.deepEqual(pay.slice(10, 12), ["001234", "=text"]);
+  assert.equal(rows.find((r) => r[2] === "计薪课时调整")?.[8], "=adjustment");
+  assert.equal(rows.find((r) => r[0] === "本月总计")?.[4], "缺少数据");
+  const pending = await first({ ...row, paymentMode: "review_only" });
+  assert.equal(pending.find((r) => r[0] === "待核对课时")?.[3], 1);
+  assert.equal(pending.find((r) => r[0] === "本月总计")?.[1], 1);
+  assert.equal(pending.find((r) => r[0] === "本月总计")?.[4], "缺少数据");
+  assert.doesNotMatch(JSON.stringify(pending), /001234|=text|=adjustment/u);
+  assert.throws(() => buildPayrollXlsx({ ...input, rows: [{ ...row, teacherId: "wrong" }] }));
+  assert.throws(() => buildPayrollXlsx({ ...input, rows: [{ ...row, hourlyRate: 0, amount: 0 }] }));
+});

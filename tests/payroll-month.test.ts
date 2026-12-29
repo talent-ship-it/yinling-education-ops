@@ -15,7 +15,9 @@ test("payroll view keeps a manually selected month and exports the complete hour
   const source = await readFile(new URL("../app/operations-client.tsx", import.meta.url), "utf8");
   assert.match(source, /const activePayrollMonth = payrollMonthSelection \|\| previousMelbournePayrollMonth\(new Date\(\)\)/u);
   assert.match(source, /onChange=\{\(event\) => \{\s*setPayrollMonthSelection\(event\.target\.value\)/u);
-  assert.match(source, /downloadPayrollExcel\(\{[\s\S]*exportMode: "hours_complete"/u);
+  assert.match(source, /exportCurrentPayroll = async .* = "hours_complete"\) =>/u);
+  assert.match(source, /onClick=\{\(\) => void exportCurrentPayroll\(\)\}/u);
+  assert.match(source, /downloadPayrollExcel\(\{[\s\S]*exportMode: mode,/u);
 });
 
 test("absent-month refresh is read-only and discards a response after month cleanup", async () => {
