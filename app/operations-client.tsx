@@ -106,7 +106,7 @@ import {
 import { opsSourceIsStale, partitionOpsSources } from "@/lib/ops-source-lifecycle";
 import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
-import { branchBlockReason, currentBranchReview, payrollTeachers, type PayrollBranchReview, type PayrollTeacher } from "@/lib/payroll-branch-review";
+import { branchBlockReason, currentBranchReview, payrollReviewRows, payrollTeachers, type PayrollBranchReview, type PayrollTeacher } from "@/lib/payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow } from "@/lib/payroll-export";
 import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, payrollWriteRejection, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
@@ -3514,11 +3514,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   );
   const sourceOnlyPayrollTeachers = useMemo(() => {
     if (jiaowubaoCompletedLessonFeed?.state !== "complete" || jiaowubaoCompletedLessonFeed.month !== activePayrollMonth) return [];
-    return payrollSourceTeachers.filter((summary) => (
+    const pending = payrollSourceTeachers.filter((summary) => (
       !jiaowubaoCompletedLessonCanGeneratePayroll(summary)
       || !summary.teacherId
       || !teachers.some((teacher) => teacher.id === summary.teacherId)
     ));
+    return payrollReviewRows(jiaowubaoCompletedLessonFeed, pending);
   }, [activePayrollMonth, jiaowubaoCompletedLessonFeed, payrollSourceTeachers, teachers]);
   const [messageFilter, setMessageFilter] = useState("open");
   const [messageQuery, setMessageQuery] = useState("");
@@ -10554,11 +10555,11 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           <section className="panel" aria-label="教务宝待核对老师">
             <div className="panel-header"><div><h2>教务宝待核对老师</h2></div></div>
             <div className="payroll-line-list">
-              {sourceOnlyPayrollTeachers.map((summary) => (
+              {sourceOnlyPayrollTeachers.map(({ summary, countLabel }) => (
                 <div className="payroll-line" key={summary.identityKey}>
                   <span><strong>{summary.sourceTeacherName ?? summary.teacherName ?? "未命名老师"}</strong></span>
                   <span>{summary.sourceHours === null ? "课时待核对" : formatHours(summary.sourceHours)}</span>
-                  <span>{summary.sourceLessonCount} 节课</span>
+                  <span>{countLabel}</span>
                   <span>{jiaowubaoCompletedLessonSourceReviewLabel(summary)}</span>
                 </div>
               ))}

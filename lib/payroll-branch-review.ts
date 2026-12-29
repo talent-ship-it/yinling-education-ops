@@ -1,5 +1,8 @@
 import { isJiaowubaoCompletedLessonUnknownBranchId as unknownBranch } from "./jiaowubao-completed-lesson-branch";
-import { matchesBranchCandidate, scheduleMatchesGroup, type JiaowubaoCompletedLessonTeacherSummary } from "./jiaowubao-completed-lesson-reconciliation";
+import {
+  jiaowubaoCompletedLessonTeacherIdentityKey as teacherKey,
+  matchesBranchCandidate, scheduleMatchesGroup, type JiaowubaoCompletedLessonTeacherSummary,
+} from "./jiaowubao-completed-lesson-reconciliation";
 import type { PayrollExportLessonEvidence as Lesson, PayrollExportScheduleEvidence as Schedule, PayrollExportTeacherLink as Link } from "./payroll-export";
 
 export type PayrollBranchReview = Readonly<{
@@ -153,6 +156,56 @@ export function payrollTeachers(input: {
       sourceLessonCount: draft.sourceLessonCount, unresolvedLessonCount: 0, unresolvedTrialLessonCount: 0,
       studentLineCount: draft.keys.size, missingStudentDisplayNameCount: 0 };
   });
+}
+
+type ReviewCount = { lessons: number; records: number };
+
+function reviewPair({ members, schedules }: Group) {
+  const first = members[0];
+  if (!first || schedules.length !== 1 || !members.every((m) => m.branchId === first.branchId)) return;
+  const [event] = schedules;
+  const historical = unknownBranch(first.branchId);
+  const matches = historical ? matchesBranchCandidate(event, members) : scheduleMatchesGroup(event, members);
+  if (matches) return { event, historical };
+}
+
+function countReviewGroup(group: Group, counts: Map<string, ReviewCount>) {
+  const pair = reviewPair(group);
+  if (!pair) return;
+  const { event, historical } = pair;
+  const { members } = group;
+  // Learner evidence is grouped by teacher, while the schedule retains each role.
+  const repeated = repeatedTeacherIds([event, ...members]);
+  for (const role of event.teachers) {
+    if (role.teacherId && repeated.has(role.teacherId)) continue;
+    const key = teacherKey(role);
+    if (!members.every((m) => m.teachers.some((t) => t.role === role.role && teacherKey(t) === key))) continue;
+    const count = counts.get(key) ?? { lessons: 0, records: 0 };
+    count.lessons++;
+    // Only unknown-branch pairs remain separate in the source summary.
+    count.records += historical ? 2 : 1;
+    counts.set(key, count);
+  }
+}
+
+function reviewCountLabel(summary: PayrollTeacher, count?: ReviewCount) {
+  if (summary.branchDraft) return `${summary.sourceLessonCount} 节课`;
+  if (!count) return `${summary.sourceLessonCount} 条来源记录`;
+  const remaining = summary.sourceLessonCount - count.records;
+  return remaining ? `${count.lessons} 节课 · ${remaining} 条来源记录` : `${count.lessons} 节课`;
+}
+
+export function payrollReviewRows(
+  feed: { items: readonly Lesson[]; scheduleEvents: readonly Schedule[] },
+  teachers: readonly PayrollTeacher[],
+) {
+  if (!teachers.length) return [];
+  const counts = new Map<string, ReviewCount>();
+  for (const group of indexEvents(feed.items, feed.scheduleEvents)) countReviewGroup(group, counts);
+  return teachers.map((summary) => ({
+    summary,
+    countLabel: reviewCountLabel(summary, counts.get(summary.identityKey)),
+  }));
 }
 
 export function branchBlockReason(teacher: PayrollTeacher, row: ReviewTarget & { branchReview?: unknown }) {
