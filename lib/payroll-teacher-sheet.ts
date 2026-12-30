@@ -73,7 +73,7 @@ function heightFor(row: Cell[]) {
 
 function teacherBlock(book: Book, teacher: SalaryTeacher, pay: Pay, index: number) {
   const details = [...teacher.students];
-  if (pay.hourAdjustment) details.push({ name: "计薪课时调整", note: pay.hourAdjustment.reason, hours: pay.hourAdjustment.hours, sourceKey: "" });
+  if (pay.hourAdjustment) details.push({ name: "计薪课时调整", note: pay.hourAdjustment.reason, hours: pay.hourAdjustment.hours, sourceKey: "", excluded: false });
   const start = book.rows.length + 1;
   const end = start + details.length - 1;
   const color = pay.currency === "CNY" ? [f.pink, f.orange, f.cyan, f.green][(index - 1) % 4] : f.overseas;

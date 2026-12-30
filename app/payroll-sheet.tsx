@@ -49,14 +49,13 @@ function sheetGroups(feed: Props["feed"], rows: Props["rows"], teachers: Props["
     const row = summary?.teacherId ? byTeacher.get(summary.teacherId) : undefined;
     const name = row?.teacherName ?? records[0].teacherName;
     const branch = summary?.branchDraft;
-    const detail = payrollStudentDetails(records).map((student) => ({ ...student,
-      excluded: Boolean(branch && student.group.some((event) => event.lessons.some((l) => !branch.keys.has(l.sourceKey)))),
+    const detail = payrollStudentDetails(records, branch?.keys).map((student) => ({ ...student,
       ambiguous: student.group.some((event) => event.issues.some((issue) => /姓名|身份|冲突|未分配|缺少学生|异常/u.test(issue))),
     }));
     const source = sourceBlocked(row, feed);
     const draft = row && !source ? initialSheetDraft(row) : null;
     return { id, row, detail, name, draft, branch, source };
-  }).filter((group) => group.detail.length && group.row?.sourceHours !== 0);
+  }).filter((group) => group.detail.length && (group.row?.sourceHours !== 0 || group.detail.some((item) => item.excluded && item.hours)));
 }
 type Group = ReturnType<typeof sheetGroups>[number];
 

@@ -185,15 +185,21 @@ export function completeHourRecords(evidence: Pick<PayrollExportEvidence, "lesso
     || a.calendarId.localeCompare(b.calendarId) || a.eventKey.localeCompare(b.eventKey) || a.teacherKey.localeCompare(b.teacherKey) || a.role.localeCompare(b.role));
 }
 
-/** Bind editable display notes to an actual learner record, not the visible row index. */
-export function payrollStudentDetails(records: readonly CompleteHourRecord[]) {
-  return completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial])).map((group) => {
+function outsideDraft(record: CompleteHourRecord, keys?: ReadonlySet<string>) {
+  if (!record.credit || !record.lessons.length) return true;
+  return !!keys && record.lessons.some((lesson) => !keys.has(lesson.sourceKey));
+}
+
+/** Bind notes and draft membership before combining repeated lessons for a learner. */
+export function payrollStudentDetails(records: readonly CompleteHourRecord[], draftKeys?: ReadonlySet<string>) {
+  const key = (item: CompleteHourRecord) => JSON.stringify([item.studentKey, item.trial, outsideDraft(item, draftKeys)]);
+  return completeHourGroups(records, key).map((group) => {
     const credits = group.filter((item) => item.credit);
     const hours = credits.length ? completeHourSum(credits.map((item) => item.hours)) : null;
     const sourceKeys = [...new Set(group.flatMap((item) => item.lessons.map((lesson) => lesson.sourceKey)))].sort();
     const { trial, studentName } = group[0];
     const name = trial && !studentName.includes("（试听）") ? `${studentName}（试听）` : studentName;
-    return { sourceKey: sourceKeys[0], binding: { trial, sourceKeys }, name, hours, group };
+    return { sourceKey: sourceKeys[0], binding: { trial, sourceKeys }, name, hours, group, excluded: outsideDraft(group[0], draftKeys) };
   }).filter((item) => item.hours !== 0);
 }
 
@@ -218,9 +224,9 @@ function lessonRoster(lines: readonly PayrollExportLine[]) {
 
 function reviewGroups(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
   const bySource = new Map<string, ReturnType<typeof payrollStudentDetails>[number]>();
-  const current = new Set(after.map((line) => line.sourceKey));
-  for (const detail of payrollStudentDetails(records)) {
-    if (detail.binding.sourceKeys.every((key) => current.has(key))) {
+  const current = new Set(after.flatMap((line) => line.sourceKey ? [line.sourceKey] : []));
+  for (const detail of payrollStudentDetails(records, current)) {
+    if (!detail.excluded) {
       for (const key of detail.binding.sourceKeys) bySource.set(key, detail);
     }
   }

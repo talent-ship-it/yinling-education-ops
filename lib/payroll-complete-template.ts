@@ -1,5 +1,6 @@
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { payrollStudentDetails } from "./payroll-complete-hours";
+import { payrollBranchDrafts } from "./payroll-branch-review";
 import { teacherSalarySheet } from "./payroll-teacher-sheet";
 import { format as f } from "./payroll-sheet-format";
 import { issueLabels } from "./payroll-sheet-editor";
@@ -109,13 +110,16 @@ export type SalaryTeacher = ReturnType<typeof salaryTeachers>[number];
 type SalaryPay = NonNullable<SalaryTeacher["pay"]>;
 
 function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord[][]) {
+  const drafts = payrollBranchDrafts(input.evidence!.lessons, input.evidence!.schedules);
   const byTeacher = new Map(input.rows.map((row) => [row.teacherKey, row]));
   const teachers = groups.map((records) => {
     const row = byTeacher.get(records[0].teacherKey);
     byTeacher.delete(records[0].teacherKey);
     const pay = checkedSalary(row, records);
-    const students = payrollStudentDetails(records).map(({ name, hours, sourceKey, group }) => ({
-      name, hours, sourceKey, note: issues(group, Boolean(pay?.branchReview)),
+    const draft = row?.teacherId ? drafts.get(row.teacherId) : undefined;
+    const details = payrollStudentDetails(records, draft?.candidates ? draft.keys : undefined);
+    const students = details.map(({ name, hours, sourceKey, group, excluded }) => ({
+      name, hours, sourceKey, excluded, note: issues(group, Boolean(pay?.branchReview)),
     }));
     return { key: records[0].teacherKey, name: pay?.teacherName ?? records[0].teacherName, students, pay };
   }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
@@ -317,7 +321,10 @@ function sourceSheet(input: PayrollWorkbookExport, records: CompleteHourRecord[]
   return { name: "数据说明", rows, widths, merges: ["A1:F1"], rowHeights };
 }
 
-const draftLabels = { included: "已计入", excluded: "未计入", absent: "暂无草稿" };
+function draftLabel(excluded: boolean, state?: "included" | "excluded" | "absent") {
+  if (!state || state === "absent") return "暂无草稿";
+  return excluded || state === "excluded" ? "未计入" : "已计入";
+}
 
 function issueText(issues: readonly string[] = []) {
   const labels = Object.entries(issueLabels).filter(([key]) => issues.includes(key)).map(([, label]) => label);
@@ -335,7 +342,7 @@ function reviewSheet(teachers: SalaryTeacher[], input: PayrollWorkbookExport) {
     teacher.students.forEach((student, index) => {
       const flag = flags?.[index];
       if (flag && flag.sourceKey !== student.sourceKey) throw new Error("教师课时明细已变化，请刷新工作表。");
-      const draft = draftLabels[flag?.draft ?? "absent"];
+      const draft = draftLabel(student.excluded, flag?.draft);
       amounts.push(student.hours);
       rows.push([cell(teacher.name, f.text), cell(student.name, f.text), cell(student.hours ?? missing, f.hours),
         cell(draft, draft === "已计入" ? f.text : f.missing), cell(issueText(flag?.issues), f.memo),

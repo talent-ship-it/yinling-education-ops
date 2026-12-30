@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildPayrollXlsx, payrollXlsxFilename, type PayrollExportEvidence, type PayrollWorkbookExport } from "../lib/payroll-export";
 import { readXlsx } from "../lib/xlsx-reader";
+import { payrollBranchDrafts } from "../lib/payroll-branch-review";
 import { completeHourRecords, payrollStudentDetails, reviewSalaryAnnotations } from "../lib/payroll-complete-hours";
 import { jiaowubaoCompletedLessonTeacherIdentityKey as teacherKey } from "../lib/jiaowubao-completed-lesson-reconciliation";
 
@@ -432,6 +433,35 @@ function salaryInput(): PayrollWorkbookExport {
     lockedBy: "approver", lockedAt: "2026-10-02T00:03:00Z" };
   return { ...input, exportMode: "salary_month", rows: [row] };
 }
+
+test("draft filters exclude schedule-only hours and split partially eligible student groups", async () => {
+  const base = fixture();
+  const first = { ...base.lessons[0], branchId: "~" };
+  const credit = (n: number) => ({ ...base.schedules[0], sourceKey: `schedule-${n}`, calendarId: `cal-${n}`,
+    teachers: [{ ...teacher, sourceTeacherHours: n }] });
+  for (const mixed of [false, true]) {
+    const rejected = { ...first, sourceKey: "lesson-3", calendarId: "cal-3", teamTitle: null };
+    const lessons = mixed ? [first, rejected] : [first];
+    const schedules = mixed ? [credit(1), credit(2), credit(3)] : [credit(1), credit(2)];
+    const draft = payrollBranchDrafts(lessons, schedules).get(teacher.teacherId)!;
+    assert.equal(draft.sourceHours, 1);
+    assert.deepEqual([...draft.keys], [first.sourceKey]);
+    const input = workbook({ ...base, lessons, schedules });
+    const details = payrollStudentDetails(completeHourRecords({ lessons, schedules }, input.month), draft.keys);
+    const review = new Map([[input.rows[0].teacherKey, details.map((item) => ({
+      sourceKey: item.sourceKey, draft: item.excluded ? "excluded" as const : "included" as const, issues: [],
+    }))]]);
+    const [, detail] = await sheets({ ...input, exportMode: "salary_month", template: {}, review });
+    const byStatus = (status: string) => detail.rows.slice(3).filter((r) => r[3] === status).map((r) => r[2]);
+    assert.deepEqual(byStatus("已计入"), [1]);
+    assert.deepEqual(byStatus("未计入"), mixed ? [2, 3] : [2]);
+    assert.equal(detail.rows[1][3], mixed ? 6 : 3);
+    const stale = details.map((item) => ({ sourceKey: item.sourceKey, draft: "included" as const, issues: [] }));
+    const [, checked] = await sheets({ ...input, exportMode: "salary_month", template: {},
+      review: new Map([[input.rows[0].teacherKey, stale]]) });
+    assert.deepEqual(checked.rows.slice(3).map((row) => row[3]), detail.rows.slice(3).map((row) => row[3]));
+  }
+});
 
 test("monthly review exports the actual cutoff and filterable pending hours without payroll data", async () => {
   const base = salaryInput();
