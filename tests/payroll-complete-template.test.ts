@@ -63,11 +63,20 @@ test("withdrawn lesson moves the worksheet note only to an unchanged surviving r
   assert.deepEqual(currentOnly, unmatched);
   assert.deepEqual(reviewSalaryAnnotations(saved, [lines[1], ...next], records), unmatched);
   for (const change of [{ studentId: "other" }, { studentName: "Other" }, { isTrial: true },
-    { note: "2026-09-15 · 16:00-18:00 · 试听" }, { sourceMemberId: "other" }]) {
+    { sourceMemberId: "other" }]) {
     const amended = { ...lines[3], ...change };
     const previous = { ...saved, lines: [...lines.slice(0, 3), amended] };
     assert.deepEqual(reviewSalaryAnnotations(previous, [next[1], amended], records), unmatched);
   }
+  // The course title changes the actual row type even when the raw isTrial flag stays false.
+  const reclassified = completeHourRecords({
+    lessons: remaining.map((lesson) => ({ ...lesson, courseTitle: "试听" })),
+    schedules: [{ ...schedules[1], courseTitle: "试听" }],
+  }, "2026-09");
+  const trialLines = next.map((line) => ({ ...line, note: "2026-09-15 · 16:00-18:00 · 试听" }));
+  assert.equal(reclassified[0].trial, true);
+  assert.equal(reclassified[0].lessons.length, 2);
+  assert.deepEqual(reviewSalaryAnnotations(saved, trialLines, reclassified), unmatched);
   const duplicate = { ...annotation, sourceKey: remaining[0].sourceKey, grade: "Y11" };
   const collision = reviewSalaryAnnotations({ lines, annotations: [annotation, duplicate] }, next, records);
   assert.deepEqual(collision, { annotations: [], unmatchedAnnotations: [annotation, duplicate] });
@@ -121,6 +130,41 @@ test("a schedule-only trial never transfers its note to a regular row with the s
   });
   assert.deepEqual(review(source("English", "English")), unmatched);
   assert.deepEqual(review({ ...current, schedules: [{ ...current.schedules[0], courseTitle: "试听" }] }), unmatched);
+});
+
+test("regular notes follow a new first lesson in a test-prep class after a schedule-only trial is withdrawn", () => {
+  const evidence = fixture();
+  const group = (calendarId: string, courseTitle: string | null, teamTitle: string) => ({
+    lessons: ["1", "2"].map((memberId) => ({ ...evidence.lessons[0], calendarId, branchId: "1", memberId,
+      studentId: `student-${memberId}`, displayStudentName: `Learner ${memberId}`, courseTitle, teamTitle,
+      sourceKey: `jwb-open-api:lesson:1:${calendarId}:${memberId}` })),
+    schedule: { ...evidence.schedules[0], calendarId, sourceKey: `schedule-${calendarId}`, courseTitle: courseTitle ?? "试听", teamTitle },
+  });
+  const retained = group("9", "英语", "常规班");
+  const snapshot = (first: ReturnType<typeof group>) => {
+    const lessons = [...first.lessons, ...retained.lessons];
+    const input = { ...evidence, lessons, schedules: [first.schedule, retained.schedule] };
+    const records = completeHourRecords(input, "2026-09");
+    const lines = workbook(input).rows[0].lines.map((line, i) => {
+      const item = lessons[i];
+      return { ...line, note: [item.lessonDate, item.timeTitle, item.courseTitle, item.teamTitle].filter(Boolean).join(" · ") };
+    });
+    return { records, lines, details: payrollStudentDetails(records) };
+  };
+  const before = snapshot(group("7", null, "体验班"));
+  const [trial, regular] = before.details.map(({ sourceKey, binding }) => ({ sourceKey, binding,
+    grade: binding.trial ? "Y8" : "Y11", note: binding.trial ? "trial only" : "regular only" }));
+  assert.deepEqual(before.details.map((detail) => detail.binding.trial), [true, false]);
+  const saved = { lines: before.lines, annotations: [trial, regular] };
+  for (const teamTitle of ["测试备考班", "试听后常规班"]) {
+    const added = group("8", "英语", teamTitle);
+    const after = snapshot(added);
+    assert.deepEqual(after.records.map((record) => [record.trial, record.lessons.length]), [[false, 2], [false, 2]]);
+    const sourceKeys = [...added.lessons, ...retained.lessons].map((lesson) => lesson.sourceKey);
+    assert.deepEqual(reviewSalaryAnnotations(saved, after.lines, after.records), {
+      annotations: [{ ...regular, sourceKey: sourceKeys[0], binding: { trial: false, sourceKeys } }], unmatchedAnnotations: [trial],
+    });
+  }
 });
 
 function fixture(): PayrollExportEvidence {

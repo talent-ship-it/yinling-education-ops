@@ -207,10 +207,10 @@ function lessonRoster(lines: readonly PayrollExportLine[]) {
     if (!line.evidenceOnly || !line.sourceKey) continue;
     const event = lessonEvent(line.sourceKey);
     const roster = groups.get(event) ?? [];
-    // Exclude just the calendar ID so a withdrawn lesson can match the same branch and members.
+    // Display notes mix course and class names. The worksheet binding tracks the actual trial group.
     const member = line.sourceKey.replace(/^(jwb-open-api:lesson:[^:]+):[^:]+:([^:]+)$/u, "$1:$2");
     roster.push(JSON.stringify([member, line.sourceMemberId, line.studentId, line.studentName,
-      line.studentMatch, line.studentKey, line.isTrial, /试听|测试/u.test(line.note ?? "")]));
+      line.studentMatch, line.studentKey, line.isTrial]));
     groups.set(event, roster);
   }
   return new Map([...groups].map(([event, roster]) => [event, JSON.stringify(roster.sort())]));
