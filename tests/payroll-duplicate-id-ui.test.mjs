@@ -28,6 +28,25 @@ test("payroll rows use occurrence-safe display keys and source-indexed mutations
   assert.doesNotMatch(source, /selectedPayrollId|setSelectedPayrollId/);
 });
 
+test("legacy review keeps verified student notes and requires consent to remove unmatched ones", async () => {
+  const source = await readFile(clientPath, "utf8");
+  const submit = source.slice(source.indexOf("const submitPayrollEdit ="), source.indexOf("const submitLp ="));
+  assert.ok(source.includes("reviewSalaryAnnotations("));
+  assert.ok(submit.includes("annotations: payrollDraft.annotations,"));
+  assert.ok(submit.includes('!data.has("discardUnmatchedAnnotations")'));
+  assert.ok(source.includes('name="discardUnmatchedAnnotations" required'));
+});
+
+test("a missing payroll snapshot leaves retry and discard reachable outside the sheet", async () => {
+  const source = await readFile(clientPath, "utf8");
+  const view = source.slice(source.indexOf("const sheetDirty ="), source.indexOf("<PayrollSheet key="));
+  assert.ok(view.includes("!sheetFeed"));
+  assert.ok(view.includes("重新读取快照"));
+  assert.ok(view.includes("放弃修改"));
+  assert.ok(view.includes('setPayrollSheetState({ stamp: "", edits: new Map() })'));
+  assert.ok(source.includes("[jiaowubaoCompletedLessonReadMonth, payrollReadAttempt]"));
+});
+
 test("editing a refreshed source requires an explicit adjustment decision", async () => {
   const source = await readFile(clientPath, "utf8");
   assert.match(source, /hourAdjustment: persisted\.hourAdjustment,/);

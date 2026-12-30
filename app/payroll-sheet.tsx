@@ -353,7 +353,10 @@ export default function PayrollSheet(props: Props) {
   const ctx = useSheet(props);
   const viewport = useSheetViewport(ctx.filter, ctx.teacher, ctx.current, !ctx.visible.length);
   const { groups, edits, visible, changePage, aud, setAud, nzd, setNzd, uses, blocked, displayed, current, pages, update } = ctx;
-  if (!groups) return <p className="form-notice" role="alert">课时有重复或月份不符，请先核对来源。</p>;
+  if (!groups) return <div className="form-notice" role="alert">
+    课时有重复或月份不符，请先核对来源。
+    {edits.size > 0 && <button type="button" className="text-button" disabled={ctx.saving} onClick={ctx.reset}>放弃修改</button>}
+  </div>;
   const disableActions = blocked || !!edits.size;
   return <section className={styles.sheet} aria-label="教师薪资工作表">
     <SheetToolbar ctx={ctx} props={props} />

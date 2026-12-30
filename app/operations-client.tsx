@@ -110,6 +110,7 @@ import { branchBlockReason, currentBranchReview, payrollReviewRows, payrollTeach
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import type { PayrollExportRow, SalaryAnnotation, SalaryRates } from "@/lib/payroll-export";
 import type { SheetState } from "./payroll-sheet";
+import { completeHourRecords, reviewSalaryAnnotations } from "@/lib/payroll-complete-hours";
 import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, payrollWriteRejection, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
 import { undoPayrollLocks, type PayrollLockReceipt } from "@/lib/payroll-lock-undo";
 import {
@@ -1978,18 +1979,30 @@ function formatHours(value: number | null | undefined) {
   return `${Number(value.toFixed(2)).toLocaleString()} 小时`;
 }
 
-function payrollDraftVersions(persisted: PayrollRow, feed: JiaowubaoCompletedLessonFeed | null) {
-  return {
+function payrollDraftVersions(
+  persisted: PayrollRow, feed: JiaowubaoCompletedLessonFeed | null,
+  source: { summary: PayrollTeacher; draftLines: readonly PayrollLine[] },
+) {
+  if (!feed?.revision || !feed.projectionRevision || persisted.month !== feed.month || persisted.teacherId !== source.summary.teacherId) return null;
+  const versions = {
     hourAdjustment: persisted.hourAdjustment,
     adjustmentNeedsReview: !jiaowubaoPayrollSourceVersionIsCurrent({
       persistedSourceRevision: persisted.sourceRevision,
       persistedProjectionRevision: persisted.sourceProjectionRevision,
-      currentSourceRevision: feed?.revision,
-      currentProjectionRevision: feed?.projectionRevision,
+      currentSourceRevision: feed.revision,
+      currentProjectionRevision: feed.projectionRevision,
     }),
-    sourceRevision: feed?.revision ?? undefined,
-    sourceProjectionRevision: feed?.projectionRevision ?? undefined,
+    sourceRevision: feed.revision,
+    sourceProjectionRevision: feed.projectionRevision,
   };
+  if (!versions.adjustmentNeedsReview || !persisted.annotations) return versions;
+  try {
+    const records = completeHourRecords({ lessons: feed.items, schedules: feed.scheduleEvents }, feed.month);
+    return { ...versions, ...reviewSalaryAnnotations(persisted, source.draftLines,
+      records.filter((record) => record.teacherKey === source.summary.identityKey)) };
+  } catch {
+    return null;
+  }
 }
 
 function confirmedJiaowubaoPay(row: PayrollRow, sourceHours: number | null) {
@@ -3279,12 +3292,13 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const [payrollMonthSelection, setPayrollMonthSelection] = useState("");
   const [payrollPage, setPayrollPage] = useState(1);
   const [selectedPayrollKey, setSelectedPayrollKey] = useState("");
-  const [payrollDraft, setPayrollDraft] = useState<(PayrollRow & { adjustmentNeedsReview?: boolean }) | null>(null);
+  const [payrollDraft, setPayrollDraft] = useState<(PayrollRow & { adjustmentNeedsReview?: boolean; unmatchedAnnotations?: readonly SalaryAnnotation[] }) | null>(null);
   const payrollDraftVersion = useRef<number | null>(null);
   const [payrollDraftSourceIndex, setPayrollDraftSourceIndex] = useState<number | null>(null);
   const [jiaowubaoCompletedLessonFeed, setJiaowubaoCompletedLessonFeed] = useState<JiaowubaoCompletedLessonFeed | null>(null);
   const [jiaowubaoCompletedLessonLoading, setJiaowubaoCompletedLessonLoading] = useState(false);
   const [jiaowubaoCompletedLessonError, setJiaowubaoCompletedLessonError] = useState(false);
+  const [payrollReadAttempt, setPayrollReadAttempt] = useState(0);
   const [jiaowubaoCompletedLessonSyncing, setJiaowubaoCompletedLessonSyncing] = useState(false);
   const [jiaowubaoCompletedLessonExporting, setJiaowubaoCompletedLessonExporting] = useState(false);
   const jiaowubaoCompletedLessonExportRunRef = useRef(false);
@@ -3903,7 +3917,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         if (!controller.signal.aborted) setJiaowubaoCompletedLessonLoading(false);
       });
     return () => controller.abort();
-  }, [jiaowubaoCompletedLessonReadMonth]);
+  }, [jiaowubaoCompletedLessonReadMonth, payrollReadAttempt]);
 
   useEffect(() => {
     if (!canPollAbsentPayrollMonth({
@@ -10507,6 +10521,11 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           }
           const sourceHours = source?.summary.sourceHours ?? null;
           const trialHours = source?.summary.trialSourceHours ?? null;
+          const versions = source ? payrollDraftVersions(persisted, jiaowubaoCompletedLessonFeed, source) : {};
+          if (!versions) {
+            notify("无法核对学员和课节，请重新读取本月快照。");
+            return;
+          }
           const draft = source && sourceHours !== null && trialHours !== null
             ? {
               ...overlayPersistedPayrollWithJiaowubaoEvidence(persisted, {
@@ -10517,7 +10536,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               }),
               lessons: Number(Math.max(0, sourceHours - trialHours).toFixed(4)),
               trialLessons: trialHours,
-              ...payrollDraftVersions(persisted, jiaowubaoCompletedLessonFeed),
+              ...versions,
               teacherTotalHours: sourceHours,
               sourceHours,
               hourVariance: 0,
@@ -10534,6 +10553,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       </button>
     );
     const sheetDirty = payrollSheetState.edits.size > 0;
+    const sheetFeed = jiaowubaoCompletedLessonFeed?.state === "complete" && jiaowubaoCompletedLessonFeed.month === activePayrollMonth
+      ? jiaowubaoCompletedLessonFeed : null;
     const sheetStamp = JSON.stringify([activePayrollMonth, payrollShared.version, jiaowubaoCompletedLessonFeed?.revision,
       jiaowubaoCompletedLessonFeed?.projectionRevision, sessionOperator]);
     const savePayrollSheet = async (change: (rows: PayrollRow[]) => PayrollRow[]) => {
@@ -10641,9 +10662,17 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ) : jiaowubaoCompletedLessonFeed?.state === "absent" ? (
           <div className="form-notice" role="status"><CircleAlert size={16} /> {activePayrollMonth} 尚未成功更新，暂无已发布的课时资料。</div>
         ) : null}
-        {!payrollAdvanced && jiaowubaoCompletedLessonFeed?.state === "complete" && jiaowubaoCompletedLessonFeed.month === activePayrollMonth && (
+        {!payrollAdvanced && !sheetFeed && !jiaowubaoCompletedLessonLoading && (sheetDirty || jiaowubaoCompletedLessonError) && (
+          <div className="form-notice" role="alert">
+            {sheetDirty && <span>未保存的修改仍在。重新读取同一版本的快照后可以继续编辑。</span>}
+            <button type="button" className="text-button" onClick={() => setPayrollReadAttempt((n) => n + 1)}>重新读取快照</button>
+            {sheetDirty && <button type="button" className="text-button"
+              onClick={() => setPayrollSheetState({ stamp: "", edits: new Map() })}>放弃修改</button>}
+          </div>
+        )}
+        {!payrollAdvanced && sheetFeed && (
           <Suspense fallback={<p role="status">正在打开薪资工作表…</p>}>
-            <PayrollSheet key={activePayrollMonth} feed={jiaowubaoCompletedLessonFeed} rows={monthPayroll} teachers={payrollSourceTeachers}
+            <PayrollSheet key={activePayrollMonth} feed={sheetFeed} rows={monthPayroll} teachers={payrollSourceTeachers}
               operator={sessionOperator} stamp={sheetStamp} state={payrollSheetState} setState={setPayrollSheetState}
               busy={jiaowubaoCompletedLessonExporting || jiaowubaoCompletedLessonSyncing || jiaowubaoCompletedLessonLoading || jiaowubaoCompletedLessonError || payrollUndoing}
               canExport={canExportSalary} exportSheet={confirmSheetExport} save={savePayrollSheet}
@@ -13207,6 +13236,10 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     event.preventDefault();
     if (!payrollDraft) return;
     const data = new FormData(event.currentTarget);
+    if (payrollDraft.unmatchedAnnotations?.length && !data.has("discardUnmatchedAnnotations")) {
+      notify("请先核对未匹配的年级和备注。");
+      return;
+    }
     const teacherName = String(data.get("teacherName") ?? "").trim();
     const month = String(data.get("month") ?? "").trim();
     const currency = String(data.get("currency") ?? payrollDraft.currency ?? "AUD") as PayrollRow["currency"];
@@ -13287,14 +13320,14 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         let targetIndex = -1;
         let persistedDraft = payrollDraft;
         if (draftSourceIndex !== null) {
-          if (current[draftSourceIndex]?.id !== payrollDraft.id) {
+          const saved = current[draftSourceIndex];
+          if (!saved || saved.id !== payrollDraft.id || saved.teacherId !== payrollDraft.teacherId || saved.month !== payrollDraft.month) {
             throw new Error("薪资列表已变化，请刷新后重试");
           }
           targetIndex = draftSourceIndex;
           persistedDraft = current[targetIndex];
         } else {
-          targetIndex = current.findIndex((row) => row.id === payrollDraft.id);
-          if (targetIndex >= 0) persistedDraft = current[targetIndex];
+          if (current.some((row) => row.id === payrollDraft.id)) throw new Error("薪资列表已变化，请刷新后重试");
         }
         const updated: PayrollRow = {
           ...persistedDraft,
@@ -13320,7 +13353,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           source: payrollDraft.source,
           sourceRevision: payrollDraft.sourceRevision,
           sourceProjectionRevision: payrollDraft.sourceProjectionRevision,
-          annotations: payrollDraft.adjustmentNeedsReview ? undefined : persistedDraft.annotations,
+          annotations: payrollDraft.annotations,
           lines: updatedLines,
           lineCount: updatedLines.length,
           amount,
@@ -15018,6 +15051,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           <label>默认课时费<input name="defaultRate" type="number" min="0" step="0.01" defaultValue={payrollDraft.rateRange?.[0] ?? (payrollDraft.source === "jiaowubao-completed-lessons" ? "" : payrollDraft.lines?.[0]?.rate ?? 0)} required /></label>
           {payrollDraft.source === "jiaowubao-completed-lessons" && <>
             <div className="form-notice span-2">教务宝原始课时 {formatPayrollHours(payrollDraft.teacherTotalHours ?? 0)}。增减值只影响本月计薪。小组课按老师课时计一次。</div>
+            {!!payrollDraft.unmatchedAnnotations?.length && <div className="form-notice span-2" role="alert">
+              <div>以下年级和备注无法对应当前学员或小组。请先核对，取消可保留原记录。
+                <ul>{payrollDraft.unmatchedAnnotations.map((entry) => <li key={entry.sourceKey}>{entry.grade} {entry.note}</li>)}</ul>
+                <label className="checkbox-field"><input type="checkbox" name="discardUnmatchedAnnotations" required />确认保存时移除以上未匹配内容</label>
+              </div>
+            </div>}
             {payrollDraft.adjustmentNeedsReview && payrollDraft.hourAdjustment && <label className="span-2">
               来源已更新。原调整 {formatPayrollHours(payrollDraft.hourAdjustment.hours)}，原因是“{payrollDraft.hourAdjustment.reason}”。
               <select name="adjustmentDecision" defaultValue="" required>

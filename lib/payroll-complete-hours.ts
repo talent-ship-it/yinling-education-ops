@@ -1,4 +1,4 @@
-import type { PayrollExportEvidence, PayrollExportLessonEvidence, PayrollExportScheduleEvidence, PayrollExportTeacherLink } from "@/lib/payroll-export";
+import type { PayrollExportEvidence, PayrollExportLine, SalaryAnnotation, PayrollExportLessonEvidence, PayrollExportScheduleEvidence, PayrollExportTeacherLink } from "@/lib/payroll-export";
 import { jiaowubaoCompletedLessonTeacherIdentityKey as teacherKey, scheduleMatchesGroup } from "@/lib/jiaowubao-completed-lesson-reconciliation";
 import { isJiaowubaoSharedTrialAccountLabel } from "@/lib/trial-operations";
 
@@ -193,6 +193,55 @@ export function payrollStudentDetails(records: readonly CompleteHourRecord[]) {
     const sourceKey = group.flatMap((item) => item.lessons.map((lesson) => lesson.sourceKey)).sort()[0];
     return { sourceKey, name: group[0].studentName, hours, group };
   }).filter((item) => item.hours !== 0);
+}
+
+// The last segment of a JWB lesson key is the member. An annotation can
+// describe the whole group, including learners other than its anchor member.
+function lessonRoster(lines: readonly PayrollExportLine[]) {
+  const groups = new Map<string, string[]>();
+  for (const line of lines) {
+    if (!line.evidenceOnly || !line.sourceKey) continue;
+    const event = line.sourceKey.slice(0, line.sourceKey.lastIndexOf(":"));
+    const roster = groups.get(event) ?? [];
+    roster.push(JSON.stringify([line.sourceKey, line.sourceMemberId, line.studentId, line.studentName,
+      line.studentMatch, line.studentKey, line.isTrial]));
+    groups.set(event, roster);
+  }
+  return new Map([...groups].map(([event, roster]) => [event, JSON.stringify(roster.sort())]));
+}
+
+function annotationTargets(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
+  const oldGroups = lessonRoster(before);
+  const groups = lessonRoster(after);
+  const current = new Set(after.map((line) => line.sourceKey));
+  const targets = new Map<string, string>();
+  for (const detail of payrollStudentDetails(records)) {
+    if (!detail.sourceKey || !current.has(detail.sourceKey)) continue;
+    for (const { sourceKey } of detail.group.flatMap((item) => item.lessons)) {
+      const event = sourceKey.slice(0, sourceKey.lastIndexOf(":"));
+      if (current.has(sourceKey) && oldGroups.has(event) && oldGroups.get(event) === groups.get(event)) {
+        targets.set(sourceKey, detail.sourceKey);
+      }
+    }
+  }
+  return targets;
+}
+
+export function reviewSalaryAnnotations(
+  saved: { lines?: readonly PayrollExportLine[]; annotations?: readonly SalaryAnnotation[] },
+  lines: readonly PayrollExportLine[], records: readonly CompleteHourRecord[],
+) {
+  const targets = annotationTargets(saved.lines ?? [], lines, records);
+  const entries = (saved.annotations ?? []).map((entry) => ({ entry, target: targets.get(entry.sourceKey) }));
+  const annotations: SalaryAnnotation[] = [];
+  const unmatchedAnnotations: SalaryAnnotation[] = [];
+  const counts = new Map<string, number>();
+  for (const { target } of entries) if (target) counts.set(target, (counts.get(target) ?? 0) + 1);
+  for (const { entry, target } of entries) {
+    if (target && counts.get(target) === 1) annotations.push({ ...entry, sourceKey: target });
+    else unmatchedAnnotations.push(entry);
+  }
+  return { annotations, unmatchedAnnotations };
 }
 
 export function completeHourAttendance(records: readonly CompleteHourRecord[]) {
