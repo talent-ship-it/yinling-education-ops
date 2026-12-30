@@ -1,6 +1,7 @@
 import { currentBranchReview, payrollBranchDrafts, type PayrollBranchReview } from "./payroll-branch-review";
 import type { PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
+import { teacherSheetArtwork, teacherSheetStyles } from "./payroll-sheet-format";
 import { completeHoursSheets, completeHoursStylesXml } from "@/lib/payroll-complete-template";
 import { createStoredOpenXmlZip, type OpenXmlPart } from "@/lib/openxml-xlsx";
 import { isJiaowubaoCompletedLessonUnknownBranchId, jiaowubaoCompletedLessonBranchDisplay } from "@/lib/jiaowubao-completed-lesson-branch";
@@ -37,7 +38,11 @@ export type PayrollExportTeacherLink = Readonly<{
   blockedTeacherIds?: readonly string[];
 }>;
 
+export type SalaryAnnotation = Readonly<{ sourceKey: string; grade: string; note: string }>;
+export type SalaryRates = Readonly<{ AUD?: number; NZD?: number }>;
+
 export type PayrollExportRow = Readonly<{
+  annotations?: readonly SalaryAnnotation[];
   teacherKey: string;
   teacherId?: string | null;
   sourceTeacherId?: string | null;
@@ -121,6 +126,7 @@ export type PayrollExportEvidence = Readonly<{
 }>;
 
 export type PayrollWorkbookExport = Readonly<{
+  template?: SalaryRates;
   month: string;
   generatedAt: string;
   exportMode?: "hours_only" | "hours_complete" | "salary_month";
@@ -129,7 +135,7 @@ export type PayrollWorkbookExport = Readonly<{
 }>;
 
 type CellValue = string | number | null;
-type Cell = Readonly<{ value: CellValue; style?: number; formula?: string }>;
+type Cell = Readonly<{ value: CellValue; style?: number; formula?: string; grade?: string }>;
 type SheetRow = readonly Cell[];
 
 type AggregatedStudent = {
@@ -224,6 +230,11 @@ function cellXml(cell: Cell, row: number, column: number) {
     return `<c r="${reference}"${style}><v>${number(cell.value, reference)}</v></c>`;
   }
   const value = safeText(cell.value, reference);
+  if (cell.grade) {
+    const grade = xml(safeText(cell.grade, reference));
+    const emphasis = `<rPr><b/><color rgb="FF${cell.grade === "缺少数据" ? "C00000" : "1F4E78"}"/></rPr>`;
+    return `<c r="${reference}"${style} t="inlineStr"><is><r>${emphasis}<t>${grade}</t></r><r><t xml:space="preserve">${xml(value)}</t></r></is></c>`;
+  }
   return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
 }
 
@@ -236,6 +247,7 @@ function printSettings(printA4 = false, landscape = false) {
 
 function worksheetXml(input: Readonly<{
   rows: readonly SheetRow[];
+  artwork?: number;
   widths: readonly number[];
   merges?: readonly string[];
   freezeRows?: number;
@@ -262,6 +274,9 @@ function worksheetXml(input: Readonly<{
     ? `<mergeCells count="${input.merges.length}">${input.merges.map((reference) => `<mergeCell ref="${xml(reference)}"/>`).join("")}</mergeCells>`
     : "";
   const { sheetPr, pageSetup } = printSettings(input.printA4, input.landscape);
+  const print = input.artwork
+    ? `<pageMargins left="0.75" right="0.75" top="1" bottom="1" header="0.51180555555555596" footer="0.51180555555555596"/><pageSetup paperSize="9" orientation="portrait"/><headerFooter scaleWithDoc="0" alignWithMargins="0"/>`
+    : `<pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>${pageSetup}`;
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   ${sheetPr}
@@ -271,8 +286,7 @@ function worksheetXml(input: Readonly<{
   <cols>${columns}</cols>
   <sheetData>${rows}</sheetData>
   ${merges}
-  <pageMargins left="0.25" right="0.25" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>
-  ${pageSetup}
+  ${print}
 </worksheet>`;
 }
 
@@ -1228,12 +1242,24 @@ function workbookRelationshipsXml(sheetCount: number) {
 </Relationships>`;
 }
 
-function packageParts(input: PayrollWorkbookExport, year: number, month: number): OpenXmlPart[] {
-  const completeSheets = input.exportMode === "hours_complete" || input.exportMode === "salary_month"
-    ? completeHoursSheets(input, year, month) : null;
-  const sheetNames = completeSheets?.map((sheet) => sheet.name) ?? ["Sheet1", "学生明细", "薪资审核", "消课证据", "排课课时", "数据来源"];
+function workbookSheets(input: PayrollWorkbookExport, year: number, month: number) {
+  if (input.exportMode === "hours_complete" || input.exportMode === "salary_month") {
+    const complete = completeHoursSheets(input, year, month);
+    const template = complete[0];
+    const original = template && "artwork" in template ? template : null;
+    const art = original ? teacherSheetArtwork(original.artwork, original.summary) : null;
+    const sheets = complete.map(worksheetXml);
+    if (art) sheets[0] = sheets[0].replace("</worksheet>", () => `${art.drawing}</worksheet>`);
+    return { sheets, sheetNames: complete.map((sheet) => sheet.name), art,
+      styles: original ? teacherSheetStyles() : completeHoursStylesXml() };
+  }
+  return legacyWorkbookSheets(input, year, month);
+}
+
+function legacyWorkbookSheets(input: PayrollWorkbookExport, year: number, month: number) {
+  const sheetNames = ["Sheet1", "学生明细", "薪资审核", "消课证据", "排课课时", "数据来源"];
   const hoursOnly = input.exportMode === "hours_only";
-  const sheets = completeSheets?.map(worksheetXml) ?? [
+  const sheets = [
     hoursOnly ? hoursOnlyMainSheet(input, year, month) : mainSheet(input, year, month),
     hoursOnly ? hoursOnlyStudentDetailSheet(input, year, month) : studentDetailSheet(input),
     hoursOnly ? hoursOnlyReviewSheet(input) : payrollReviewSheet(input),
@@ -1241,15 +1267,21 @@ function packageParts(input: PayrollWorkbookExport, year: number, month: number)
     scheduleEvidenceSheet(input),
     sourceSheet(input),
   ];
+  return { sheets, sheetNames, art: null, styles: stylesXml() };
+}
+
+function packageParts(input: PayrollWorkbookExport, year: number, month: number): OpenXmlPart[] {
+  const { sheets, sheetNames, art, styles } = workbookSheets(input, year, month);
   const timestamp = new Date(input.generatedAt).toISOString();
   return [
-    { name: "[Content_Types].xml", xml: contentTypesXml(sheetNames.length) },
+    { name: "[Content_Types].xml", xml: contentTypesXml(sheetNames.length).replace("</Types>", `${art?.types ?? ""}</Types>`) },
+    ...(art?.parts ?? []),
     { name: "_rels/.rels", xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>` },
     { name: "docProps/core.xml", xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${xml(`吟领教育 ${input.month} 教务宝课时表`)}</dc:title><dc:creator>Yinling Operations</dc:creator><cp:lastModifiedBy>Yinling Operations</cp:lastModifiedBy><dcterms:created xsi:type="dcterms:W3CDTF">${timestamp}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${timestamp}</dcterms:modified></cp:coreProperties>` },
     { name: "docProps/app.xml", xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Yinling Operations</Application><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>${sheetNames.length}</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size="${sheetNames.length}" baseType="lpstr">${sheetNames.map((name) => `<vt:lpstr>${xml(name)}</vt:lpstr>`).join("")}</vt:vector></TitlesOfParts><Company>吟领教育</Company><AppVersion>1.0</AppVersion></Properties>` },
     { name: "xl/workbook.xml", xml: workbookXml(sheetNames) },
     { name: "xl/_rels/workbook.xml.rels", xml: workbookRelationshipsXml(sheetNames.length) },
-    { name: "xl/styles.xml", xml: completeSheets ? completeHoursStylesXml() : stylesXml() },
+    { name: "xl/styles.xml", xml: styles },
     ...sheets.map((sheet, index) => ({ name: `xl/worksheets/sheet${index + 1}.xml`, xml: sheet })),
   ];
 }

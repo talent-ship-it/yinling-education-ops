@@ -1,4 +1,6 @@
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
+import { payrollStudentDetails } from "./payroll-complete-hours";
+import { teacherSalarySheet } from "./payroll-teacher-sheet";
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollExportRow, PayrollWorkbookExport } from "@/lib/payroll-export";
 import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
@@ -101,7 +103,7 @@ function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourR
 }
 
 const missing = "缺少数据";
-type SalaryTeacher = ReturnType<typeof salaryTeachers>[number];
+export type SalaryTeacher = ReturnType<typeof salaryTeachers>[number];
 type SalaryPay = NonNullable<SalaryTeacher["pay"]>;
 
 function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord[][]) {
@@ -110,9 +112,9 @@ function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord
     const row = byTeacher.get(records[0].teacherKey);
     byTeacher.delete(records[0].teacherKey);
     const pay = checkedSalary(row, records);
-    const students = completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial]))
-      .map((group) => ({ name: group[0].studentName, hours: total(group), note: issues(group, Boolean(pay?.branchReview)) }))
-      .filter((student) => student.hours !== 0);
+    const students = payrollStudentDetails(records).map(({ name, hours, sourceKey, group }) => ({
+      name, hours, sourceKey, note: issues(group, Boolean(pay?.branchReview)),
+    }));
     return { name: pay?.teacherName ?? records[0].teacherName, students, pay };
   }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
   if ([...byTeacher.values()].some((row) => row.paymentMode === "payable" || (row.sourceHours ?? 0) > 0)) {
@@ -317,6 +319,9 @@ export function completeHoursSheets(input: PayrollWorkbookExport, year: number, 
   if (!input.evidence) throw new Error("完整课时表缺少双源快照。");
   const records = completeHourRecords(input.evidence, input.month);
   const groups = teacherGroups(records);
+  if (input.exportMode === "salary_month" && input.template) {
+    return [teacherSalarySheet(salaryTeachers(input, groups), year, month, input.template)];
+  }
   const main = input.exportMode === "salary_month" ? salarySheet(input, groups, year, month) : mainSheet(groups, year, month);
   const sheets = [main, detailSheet(groups), rawSheet(records), sourceSheet(input, records, groups, year, month)];
   sheets[1].rowHeights.set(1, 30); sheets[2].rowHeights.set(1, 30);

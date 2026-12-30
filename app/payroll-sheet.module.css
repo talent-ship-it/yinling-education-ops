@@ -1,0 +1,93 @@
+.sheet {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  --attention: #fff4d6;
+  --attention-text: #804307;
+}
+.toolbar, .meta, .status, .identity, .picker, .exchange, .verify {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.toolbar { padding: 14px 16px 8px; }
+.meta { padding: 6px 16px 12px; font-size: 12px; color: var(--muted); gap: 10px; }
+footer.meta { padding-block: 10px; }
+.spacer { flex: 1; }
+.picker, .exchange input {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.picker { padding-inline: 10px 4px; gap: 2px; color: var(--brand-deep); }
+.picker select, .sheet table select, .sheet table input:not([type="checkbox"]), .exchange input {
+  font: inherit;
+  font-size: 13px;
+  padding: 6px;
+  min-width: 0;
+  min-height: 34px;
+  color: var(--ink);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  box-shadow: none;
+}
+.picker select { width: 165px; }
+.picker select, .sheet table :is(input,select) { border: 1px solid transparent; }
+.sheet table input:not([type="checkbox"]), .sheet table select { width: 100%; }
+.exchange input { width: 83px; min-height: 32px; }
+.sheet table :is(input,select):enabled:hover { border-color: var(--brand-line); }
+.sheet [aria-invalid="true"], .sheet table input[aria-invalid="true"]:not([type="checkbox"]), .sheet table select[aria-invalid="true"], .flag, .alert {
+  background: var(--attention);
+  color: var(--attention-text);
+}
+.sheet [aria-invalid="true"]::placeholder { color: var(--attention-text); opacity: 1; }
+.sheet :is(input,select,button,.viewport):focus-visible { outline: 2px solid var(--brand-deep); outline-offset: -2px; }
+.alert, .empty { margin: 0; padding: 14px 16px; font-size: 13px; }
+.viewport {
+  overflow: auto;
+  max-height: min(66vh, 740px);
+  border-block: 1px solid var(--line);
+  overscroll-behavior-inline: contain;
+  scroll-padding: 48px 12px 12px 188px;
+}
+.viewport table { border-spacing: 0; table-layout: fixed; width: max-content; text-align: left; font-size: 13px; }
+.viewport th, .viewport td {
+  padding: 4px 6px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.viewport th { background: var(--surface); position: sticky; z-index: 1; }
+.viewport thead th { top: 0; padding: 11px 10px; z-index: 2; background: var(--surface-tint); color: var(--brand-ink); white-space: nowrap; font-weight: 600; }
+.viewport tbody th, .viewport thead th:first-child { left: 0; box-shadow: 2px 0 3px #123f3b09; }
+.viewport thead th:first-child { z-index: 3; }
+.viewport tbody th { padding: 8px; vertical-align: top; }
+.viewport tbody tr:hover td:not(.flag) { background: var(--surface-subtle); }
+.viewport td label:not(.verify), .viewport small { display: block; font-size: 11px; color: var(--muted); }
+.viewport small.flag { color: var(--attention-text); }
+.viewport .number { text-align: right; padding-right: 10px; }
+.identity { flex-wrap: nowrap; gap: 4px; }
+.identity input { font-weight: 600; }
+.status { padding: 3px 0 0 3px; font-weight: 400; font-size: 12px; color: var(--muted); }
+.status button { min-height: 28px; min-width: 34px; border: 0; padding: 2px; font-size: inherit; color: var(--brand-deep); background: none; cursor: pointer; }
+.status button:disabled { color: var(--muted); opacity: .65; cursor: default; }
+.status button:enabled:hover { text-decoration: underline; }
+.account:not(:focus) { -webkit-text-security: disc; }
+.verify { cursor: pointer; flex-wrap: nowrap; font-size: 12px; min-height: 30px; }
+.verify input { width: 16px; height: 16px; min-height: 0; margin: 0; accent-color: var(--brand-deep); }
+@media (max-width: 700px) {
+  .picker { flex: 1 1 130px; min-width: 0; flex-wrap: nowrap; }
+  .picker select { flex: 1; width: 100%; }
+  .toolbar, .meta { padding-inline: 10px; }
+  .toolbar .spacer, .meta .spacer { display: none; }
+  .viewport tbody th, .viewport thead th:first-child { left: auto; }
+  .viewport { scroll-padding-left: 8px; }
+  .sheet .toolbar button, .status button, .sheet table input:not([type="checkbox"]), .sheet table select { min-height: 42px; }
+}

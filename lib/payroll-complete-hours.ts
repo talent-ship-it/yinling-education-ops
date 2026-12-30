@@ -176,13 +176,23 @@ function recordsForCalendar(schedules: readonly PayrollExportScheduleEvidence[],
   return records;
 }
 
-export function completeHourRecords(evidence: PayrollExportEvidence, month: string) {
+export function completeHourRecords(evidence: Pick<PayrollExportEvidence, "lessons" | "schedules">, month: string) {
   const lessonsByCalendar = indexLessons(evidence.lessons, month);
   const schedulesByCalendar = indexSchedules(evidence.schedules, month);
   const calendars = new Set([...lessonsByCalendar.keys(), ...schedulesByCalendar.keys()]);
   const records = [...calendars].flatMap((calendarId) => recordsForCalendar(schedulesByCalendar.get(calendarId) ?? [], lessonsByCalendar.get(calendarId) ?? []));
   return records.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time)
     || a.calendarId.localeCompare(b.calendarId) || a.eventKey.localeCompare(b.eventKey) || a.teacherKey.localeCompare(b.teacherKey) || a.role.localeCompare(b.role));
+}
+
+/** Bind editable display notes to an actual learner record, not the visible row index. */
+export function payrollStudentDetails(records: readonly CompleteHourRecord[]) {
+  return completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial])).map((group) => {
+    const credits = group.filter((item) => item.credit);
+    const hours = credits.length ? completeHourSum(credits.map((item) => item.hours)) : null;
+    const sourceKey = group.flatMap((item) => item.lessons.map((lesson) => lesson.sourceKey)).sort()[0];
+    return { sourceKey, name: group[0].studentName, hours, group };
+  }).filter((item) => item.hours !== 0);
 }
 
 export function completeHourAttendance(records: readonly CompleteHourRecord[]) {

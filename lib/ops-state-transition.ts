@@ -1,5 +1,6 @@
 import { currentBranchReview } from "./payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, validHourAdjustment } from "./payroll-settlement";
+import { validSalaryAnnotations } from "./payroll-sheet-editor";
 import { isLessonDuration } from "./lesson-duration";
 import { meetingIdForOccurrenceValue } from "./bbb-analytics";
 import {
@@ -1277,6 +1278,9 @@ function assertPayrollSummary(summary: RecordValue) {
     invalid("薪资学生明细来源证据标记格式不正确。");
   }
   const hasEvidenceOnlyLines = evidenceOnlyLines.length > 0;
+  if (summary.annotations !== undefined && (!hasEvidenceOnlyLines || !validSalaryAnnotations(summary.annotations, lines))) {
+    invalid("年级和备注须对应该教师本月的学生来源记录。");
+  }
   const adjustment = summary.hourAdjustment;
   if (adjustment !== undefined && (summary.source !== "jiaowubao-completed-lessons" || !hasEvidenceOnlyLines || !validHourAdjustment(adjustment))) {
     invalid("调整须对应教务宝教师课时，填写有效的增减课时和原因。");

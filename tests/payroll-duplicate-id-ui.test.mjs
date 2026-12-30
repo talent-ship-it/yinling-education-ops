@@ -42,6 +42,8 @@ test("payroll export and locking fail closed on stale or missing current JWB evi
 
   assert.match(source, /const \[jiaowubaoCompletedLessonExporting, setJiaowubaoCompletedLessonExporting\] = useState\(false\)/);
   assert.match(source, /const exportCurrentPayroll = async \(mode: "hours_complete" \| "salary_month"/);
+  assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month", template\)/);
+  assert.match(source, /template: salaryExport \? template : undefined/);
   assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month"\)/);
   assert.match(source, /salaryExport && salaryNeedsReview\(row\)/);
   assert.match(source, /function salaryNeedsReview[\s\S]*row\.status !== "已锁定"/);
@@ -108,6 +110,9 @@ test("payroll mutation controls are disabled while a validated export is running
 
   assert.match(source, /disabled=\{jiaowubaoCompletedLessonExporting\}[\s\S]*onClick=\{\(\) => setModal\("payrollNew"\)\}/);
   assert.match(source, /disabled=\{jiaowubaoCompletedLessonExporting \|\| !hasReadyJiaowubaoEvidenceForPayrollMonth[\s\S]*onClick=\{lockAllReadyPayroll\}/);
-  assert.match(source, /className="secondary-button full"[\s\S]*disabled=\{jiaowubaoCompletedLessonExporting\}[\s\S]*setModal\("payrollEdit"\)/);
+  const editor = source.slice(source.indexOf("const editPayrollTeacher ="), source.indexOf("const sheetDirty ="));
+  assert.match(editor, /disabled=\{jiaowubaoCompletedLessonExporting \|\| options\?\.blocked\}/);
+  assert.match(editor, /onClick=\{\(\) => \{[\s\S]*setModal\("payrollEdit"\)/);
+  assert.match(source, /\{editPayrollTeacher\(selectedPayroll\)\}/);
   assert.match(source, /disabled=\{jiaowubaoCompletedLessonExporting \|\| Boolean\(jiaowubaoPayrollLockBlockReason\(selectedPayroll\)\)\}/);
 });

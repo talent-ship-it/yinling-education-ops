@@ -272,6 +272,43 @@ function salaryInput(): PayrollWorkbookExport {
   return { ...input, exportMode: "salary_month", rows: [row] };
 }
 
+test("template keeps one worksheet, group formulas, current notes, leading zeros and explicit conversion", async () => {
+  const source = salaryInput();
+  const row = { ...source.rows[0], bankAccount: "0012345", bankName: "Synthetic Bank", section: "Tier One",
+    annotations: [{ sourceKey: "lesson-1", grade: "Year 9", note: "=1+1" }] };
+  const input = { ...source, rows: [row], template: { NZD: 3.25 } };
+  const result = await sheets(input);
+  assert.deepEqual(result.map((s) => s.name), ["Sheet1"]);
+  const rows = result[0].rows;
+  assert.equal(rows[0][0], "2026年9月薪资统计表");
+  assert.equal(rows[2][9], "薪资分层");
+  const first = rows.find((r) => r[1] === "Teacher One")!;
+  assert.deepEqual(first.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
+  assert.match(String(first[8]), /Year 9.*=1\+1/s);
+  assert.deepEqual(first.slice(9, 12), ["Tier One", "Synthetic Bank", "0012345"]);
+  assert.equal(rows.find((r) => r[0] === "本月总计（人民币元）")?.[7], 142.19);
+  const xml = new TextDecoder().decode(buildPayrollXlsx(input));
+  assert.match(xml, /mergeCell ref="A1:I1"/);
+  assert.match(xml, /mergeCell ref="K(\d+):K\d+"/);
+  assert.match(xml, /width="37.1875"/);
+  assert.match(xml, /paperSize="9" orientation="portrait"/);
+  assert.doesNotMatch(xml, /<f>=?1\+1<\/f>/);
+  assert.equal((await sheets({ ...input, template: {} }))[0].rows.find((r) => r[0] === "本月总计（人民币元）")?.[7], "缺少数据");
+  assert.throws(() => buildPayrollXlsx({ ...input, template: { NZD: -1 } }), /汇率/);
+});
+
+test("template never copies draft money or private notes and keeps incomplete totals visibly missing", async () => {
+  const source = salaryInput();
+  const input = { ...source, template: { NZD: 3 }, rows: [{ ...source.rows[0], paymentMode: "review_only" as const,
+    annotations: [{ sourceKey: "lesson-1", grade: "SECRET GRADE", note: "SECRET NOTE" }] }] };
+  const result = await sheets(input);
+  const main = result[0].rows;
+  assert.doesNotMatch(JSON.stringify(result), /SECRET|PRIVATE|43\.75|补课确认/u);
+  assert.equal(main.find((r) => r[1] === "Teacher One")?.[3], 1);
+  assert.equal(main.find((r) => r[0] === "本月总计（人民币元）")?.[7], "缺少数据");
+  assert.equal((await sheets({ ...input, exportMode: "hours_complete" } )).length, 4);
+});
+
 test("salary month uses teacher role hours once, includes the correction, and preserves the private hours-only export", async () => {
   const input = salaryInput();
   const result = await sheets(input);
@@ -303,6 +340,8 @@ test("salary month requires branch verification for historical evidence even on 
   const result = await sheets({ ...input, evidence, rows: [verified] });
   assert.deepEqual(result[0].rows.find((r) => r[1] === "Teacher One")!.slice(3, 8), [1, 35, 35, 1.25, 43.75]);
   assert.match(JSON.stringify(result[0]), /North/u);
+  const [template] = await sheets({ ...input, evidence, rows: [verified], template: {} });
+  assert.doesNotMatch(JSON.stringify(template), /关联待核对|分校来源缺失/u);
   assert.doesNotMatch(JSON.stringify(result[0]), /分校来源缺失/u);
   assert.match(JSON.stringify(result[2]), /分校来源缺失/u);
   const hoursOnly = await sheets({ ...input, evidence, rows: [verified], exportMode: "hours_complete" });
