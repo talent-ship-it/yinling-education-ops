@@ -190,8 +190,10 @@ export function payrollStudentDetails(records: readonly CompleteHourRecord[]) {
   return completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial])).map((group) => {
     const credits = group.filter((item) => item.credit);
     const hours = credits.length ? completeHourSum(credits.map((item) => item.hours)) : null;
-    const sourceKey = group.flatMap((item) => item.lessons.map((lesson) => lesson.sourceKey)).sort()[0];
-    return { sourceKey, name: group[0].studentName, hours, group };
+    const sourceKeys = [...new Set(group.flatMap((item) => item.lessons.map((lesson) => lesson.sourceKey)))].sort();
+    const { trial, studentName } = group[0];
+    const name = trial && !studentName.includes("（试听）") ? `${studentName}（试听）` : studentName;
+    return { sourceKey: sourceKeys[0], binding: { trial, sourceKeys }, name, hours, group };
   }).filter((item) => item.hours !== 0);
 }
 
@@ -214,62 +216,46 @@ function lessonRoster(lines: readonly PayrollExportLine[]) {
   return new Map([...groups].map(([event, roster]) => [event, JSON.stringify(roster.sort())]));
 }
 
-function retainedRosterTargets(targets: ReadonlyMap<string, string>, groups: ReadonlyMap<string, string>) {
-  const retained = new Map<string, string | null>();
-  for (const [key, target] of targets) {
-    const roster = groups.get(lessonEvent(key));
-    if (!roster || roster !== groups.get(lessonEvent(target))) continue;
-    const previous = retained.get(roster);
-    retained.set(roster, previous === undefined || previous === target ? target : null);
-  }
-  return retained;
-}
-
-function unchangedLessonTargets(
-  after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[],
-  oldGroups: ReadonlyMap<string, string>, groups: ReadonlyMap<string, string>,
-) {
+function reviewGroups(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
+  const bySource = new Map<string, ReturnType<typeof payrollStudentDetails>[number]>();
   const current = new Set(after.map((line) => line.sourceKey));
-  const targets = new Map<string, string>();
   for (const detail of payrollStudentDetails(records)) {
-    if (!detail.sourceKey || !current.has(detail.sourceKey)) continue;
-    for (const { sourceKey } of detail.group.flatMap((item) => item.lessons)) {
-      const event = lessonEvent(sourceKey);
-      if (current.has(sourceKey) && oldGroups.has(event) && oldGroups.get(event) === groups.get(event)) {
-        targets.set(sourceKey, detail.sourceKey);
-      }
+    if (detail.binding.sourceKeys.every((key) => current.has(key))) {
+      for (const key of detail.binding.sourceKeys) bySource.set(key, detail);
     }
   }
-  return targets;
+  return { bySource, previous: lessonRoster(before), current: lessonRoster(after) };
 }
 
-function annotationTargets(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
-  const oldGroups = lessonRoster(before);
-  const groups = lessonRoster(after);
-  const targets = unchangedLessonTargets(after, records, oldGroups, groups);
-  const retained = retainedRosterTargets(targets, groups);
-  for (const line of before) {
-    if (!line.evidenceOnly || !line.sourceKey) continue;
-    const event = lessonEvent(line.sourceKey);
-    const roster = oldGroups.get(event);
-    const target = roster && retained.get(roster);
-    if (target && !groups.has(event)) targets.set(line.sourceKey, target);
-  }
-  return targets;
+function annotationTarget(entry: SalaryAnnotation, { bySource, previous, current }: ReturnType<typeof reviewGroups>) {
+  // Only the original worksheet knows which lessons belonged to a schedule-only trial.
+  const saved = entry.binding;
+  if (!saved || !saved.sourceKeys.every((key) => previous.has(lessonEvent(key)))) return;
+  const retained = saved.sourceKeys.filter((key) => current.has(lessonEvent(key)));
+  const target = bySource.get(retained[0]);
+  if (!target || target.binding.trial !== saved.trial) return;
+  if (retained.some((key) => bySource.get(key) !== target || previous.get(lessonEvent(key)) !== current.get(lessonEvent(key)))) return;
+  // A split, a merge with another old row, or a different roster needs explicit review.
+  const original = new Set(saved.sourceKeys);
+  if (target.binding.sourceKeys.some((key) => previous.has(lessonEvent(key)) && !original.has(key))) return;
+  if (previous.get(lessonEvent(entry.sourceKey)) !== current.get(lessonEvent(target.sourceKey))) return;
+  return target;
 }
 
 export function reviewSalaryAnnotations(
   saved: { lines?: readonly PayrollExportLine[]; annotations?: readonly SalaryAnnotation[] },
   lines: readonly PayrollExportLine[], records: readonly CompleteHourRecord[],
 ) {
-  const targets = annotationTargets(saved.lines ?? [], lines, records);
-  const entries = (saved.annotations ?? []).map((entry) => ({ entry, target: targets.get(entry.sourceKey) }));
+  const groups = reviewGroups(saved.lines ?? [], lines, records);
+  const entries = (saved.annotations ?? []).map((entry) => ({ entry, target: annotationTarget(entry, groups) }));
   const annotations: SalaryAnnotation[] = [];
   const unmatchedAnnotations: SalaryAnnotation[] = [];
   const counts = new Map<string, number>();
-  for (const { target } of entries) if (target) counts.set(target, (counts.get(target) ?? 0) + 1);
+  for (const { target } of entries) if (target) counts.set(target.sourceKey, (counts.get(target.sourceKey) ?? 0) + 1);
   for (const { entry, target } of entries) {
-    if (target && counts.get(target) === 1) annotations.push({ ...entry, sourceKey: target });
+    if (target && counts.get(target.sourceKey) === 1) {
+      annotations.push({ ...entry, sourceKey: target.sourceKey, binding: target.binding });
+    }
     else unmatchedAnnotations.push(entry);
   }
   return { annotations, unmatchedAnnotations };

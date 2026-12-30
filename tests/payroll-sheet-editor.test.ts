@@ -34,6 +34,11 @@ test("worksheet binds student notes to the same teacher's source, preserves text
   assert.equal(validSalaryAnnotations([...draft.annotations, ...draft.annotations], row.lines), false);
   assert.equal(validSalaryAnnotations([{ ...draft.annotations[0], sourceKey: "other" }], row.lines), false);
   assert.equal(validSalaryAnnotations([{ ...draft.annotations[0], note: "x".repeat(251) }], row.lines), false);
+  const withGroup = (binding: unknown) => validSalaryAnnotations([{ ...draft.annotations[0], binding }], row.lines);
+  assert.ok(withGroup({ trial: false, sourceKeys: ["key"] }));
+  for (const binding of [null, {}, { trial: true, sourceKeys: [] }, { trial: "yes", sourceKeys: ["key"] },
+    { trial: false, sourceKeys: ["key", "another"] }, { trial: true, sourceKeys: ["key", "key"] },
+    { trial: false, sourceKeys: ["key"], unexpected: 1 }]) assert.equal(withGroup(binding), false);
   const flags = { source: false, branch: true, excluded: 0, grade: "", fx: {} };
   const issues = sheetIssues(original, flags);
   assert.ok(["branch", "grade", "rate", "currency"].every((key) => issues.includes(key)));

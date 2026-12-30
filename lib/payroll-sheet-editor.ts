@@ -26,12 +26,21 @@ export type SheetDraft = ReturnType<typeof initialSheetDraft>;
 export type SheetEdit<T> = { original: T; sourceIndex: number | null; draft: SheetDraft; branchRequired: boolean; excluded: number };
 export type SheetVersion = { month: string; sourceRevision: string; sourceProjectionRevision: string; operator: string };
 
+function takeAnnotationSources(entry: SalaryAnnotation, keys: Set<unknown>) {
+  const { binding, sourceKey } = entry;
+  if (binding === undefined) return keys.delete(sourceKey);
+  return binding !== null && typeof binding.trial === "boolean" && Array.isArray(binding.sourceKeys)
+    && binding.sourceKeys[0] === sourceKey && binding.sourceKeys.length <= keys.size
+    && Object.keys(binding).every((field) => field === "trial" || field === "sourceKeys")
+    && binding.sourceKeys.every((key) => typeof key === "string" && keys.delete(key));
+}
+
 export function validSalaryAnnotations(value: unknown, lines: readonly { sourceKey?: unknown }[]) {
   if (!Array.isArray(value) || value.length > lines.length) return false;
   const keys = new Set(lines.map((item) => item.sourceKey));
-  return value.every((a: SalaryAnnotation) => a && typeof a.sourceKey === "string" && keys.delete(a.sourceKey)
+  return value.every((a: SalaryAnnotation) => a && typeof a.sourceKey === "string" && takeAnnotationSources(a, keys)
     && typeof a.grade === "string" && a.grade.length <= 48 && typeof a.note === "string" && a.note.length <= 250
-    && Object.keys(a).every((key) => ["sourceKey", "grade", "note"].includes(key)));
+    && Object.keys(a).every((key) => ["sourceKey", "grade", "note", "binding"].includes(key)));
 }
 
 function fxNumber(raw: string) {

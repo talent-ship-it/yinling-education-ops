@@ -92,7 +92,7 @@ function fieldProps(label: string, value: string, change: (value: string) => voi
 
 function NoteCells({ draft, item, update }: { draft: SheetDraft; item: Detail; update: Update }) {
   const set = (field: "grade" | "note", value: string) => {
-    const entry = { sourceKey: item.sourceKey, grade: item.grade, note: item.note, [field]: value };
+    const entry = { sourceKey: item.sourceKey, binding: item.binding, grade: item.grade, note: item.note, [field]: value };
     const annotations = draft.annotations.filter((a) => a.sourceKey !== item.sourceKey);
     if (entry.grade || entry.note) annotations.push(entry);
     update({ annotations });

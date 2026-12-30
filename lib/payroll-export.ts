@@ -38,7 +38,10 @@ export type PayrollExportTeacherLink = Readonly<{
   blockedTeacherIds?: readonly string[];
 }>;
 
-export type SalaryAnnotation = Readonly<{ sourceKey: string; grade: string; note: string }>;
+export type SalaryAnnotation = Readonly<{
+  sourceKey: string; grade: string; note: string;
+  binding?: Readonly<{ trial: boolean; sourceKeys: readonly string[] }>;
+}>;
 export type SalaryRates = Readonly<{ AUD?: number; NZD?: number }>;
 
 export type PayrollExportRow = Readonly<{
