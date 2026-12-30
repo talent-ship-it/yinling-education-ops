@@ -61,7 +61,11 @@ test("payroll export and locking fail closed on stale or missing current JWB evi
 
   assert.match(source, /const \[jiaowubaoCompletedLessonExporting, setJiaowubaoCompletedLessonExporting\] = useState\(false\)/);
   assert.match(source, /const exportCurrentPayroll = async \(mode: "hours_complete" \| "salary_month"/);
-  assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month", template\)/);
+  assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month", template, review\)/);
+  assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month", \{\}, review\)/);
+  assert.match(source, /if \(mode === "salary_month" && !template && !canExportSalary\) return null/);
+  assert.match(source, /const reviewedFeed = reviewedPayrollFeed\(mode, template\)/);
+  assert.match(source, /const paymentMode = freshFeed\.provisional \|\|/);
   assert.match(source, /template: salaryExport \? template : undefined/);
   assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month"\)/);
   assert.match(source, /salaryExport && salaryNeedsReview\(row\)/);

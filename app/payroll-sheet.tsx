@@ -7,7 +7,7 @@ import { commitSheetEdits, conversionRates, initialSheetDraft, issueLabels, shee
   type SheetDraft, type SheetFocus, type SheetVersion } from "@/lib/payroll-sheet-editor";
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollTeacher } from "@/lib/payroll-branch-review";
-import type { SalaryRates } from "@/lib/payroll-export";
+import type { SalaryRates, SalaryReview } from "@/lib/payroll-export";
 import type { JiaowubaoCompletedLessonFeed } from "./jiaowubao-completed-month-evidence";
 import type { PayrollDisplayRow, PayrollRow } from "./operations-client";
 import styles from "./payroll-sheet.module.css";
@@ -24,7 +24,7 @@ export type SheetState = { stamp: string; edits: Drafts };
 type Props = {
   feed: JiaowubaoCompletedLessonFeed; rows: PayrollDisplayRow[]; teachers: PayrollTeacher[]; operator: string;
   state: SheetState; stamp: string; setState: (state: SheetState) => void;
-  canExport: boolean; busy: boolean; exportSheet: (rates: SalaryRates) => void;
+  canExport: boolean; busy: boolean; exportSheet: (rates: SalaryRates, review: SalaryReview) => void;
   save: (updater: (rows: PayrollRow[]) => PayrollRow[]) => Promise<void>;
   edit: (row: PayrollDisplayRow, options: { blocked: boolean }) => ReactNode; lock: (row: PayrollDisplayRow) => void;
   block: (row: PayrollDisplayRow) => string | null;
@@ -71,6 +71,14 @@ function displayRows(group: Group, draft: SheetDraft | null, fx: SalaryRates) {
     return { ...item, id: group.id, issues, grade, note };
   });
 }
+// Export only issue codes from the entire worksheet. Never copy unsaved inputs or private draft values.
+function reviewFlags(groups: Group[], rates: SalaryRates): SalaryReview {
+  return new Map(groups.map((group) => [group.id, displayRows(group, group.draft, rates).map((item) => ({
+    sourceKey: item.sourceKey, issues: item.issues,
+    draft: !group.draft ? "absent" as const : item.excluded ? "excluded" as const : "included" as const,
+  }))]));
+}
+
 type Detail = ReturnType<typeof displayRows>[number];
 type Update = (value: Partial<SheetDraft>) => void;
 
@@ -339,8 +347,9 @@ function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props:
       {edits.size > 0 && <button type="button" className="text-button" disabled={saving} onClick={reset}>放弃修改</button>}
       <button type="button" className="secondary-button" disabled={blocked || !edits.size} onClick={() => void save()}>
         <Save size={16} />{saving ? "保存中…" : `保存修改${edits.size ? ` (${edits.size})` : ""}`}</button>
-      <button type="button" className="primary-button" disabled={disabled} onClick={() => props.exportSheet(rates)}>
-        <Download size={16} />导出整月 Excel</button>
+      <button type="button" className="primary-button" disabled={disabled}
+        onClick={() => props.exportSheet(rates, reviewFlags(groups, rates))}>
+        <Download size={16} />{props.feed.provisional ? "导出月中核对 Excel" : "导出整月 Excel"}</button>
     </div>);
 }
 
@@ -362,7 +371,7 @@ export default function PayrollSheet(props: Props) {
     <SheetToolbar ctx={ctx} props={props} />
     <div className={styles.meta}>
       <span role="status">{visible.length} / {groups.length} 位老师 · {visible.reduce((n, item) => n + item.details.length, 0)} 条明细</span>
-      <span>未锁定只导出课时</span>
+      <span>{props.feed.provisional ? "月中仅核对课时，整月更新后可锁定" : "未锁定只导出课时"}</span>
       <div className={styles.spacer} />
       <span>本次导出汇率</span>
       <Exchange code="AUD" value={aud} set={setAud} required={uses("AUD")} />

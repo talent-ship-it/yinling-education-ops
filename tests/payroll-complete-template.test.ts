@@ -433,6 +433,52 @@ function salaryInput(): PayrollWorkbookExport {
   return { ...input, exportMode: "salary_month", rows: [row] };
 }
 
+test("monthly review exports the actual cutoff and filterable pending hours without payroll data", async () => {
+  const base = salaryInput();
+  const input = { ...base, template: {}, evidence: { ...base.evidence!, dataThrough: "2026-09-20", provisional: true },
+    rows: [{ ...base.rows[0], paymentMode: "review_only" as const, annotations: [{ sourceKey: "lesson-1", grade: "SECRET", note: "SECRET" }] }],
+    review: new Map([[base.rows[0].teacherKey, [{ sourceKey: "lesson-1", draft: "excluded" as const, issues: ["source", "SECRET"] }]]]) };
+  const result = await sheets(input);
+  assert.deepEqual(result.map((s) => s.name), ["Sheet1", "待核对明细"]);
+  const [salary, detail] = result.map((s) => s.rows);
+  assert.match(String(salary[0][0]), /月中核对.*2026-09-20/u);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|SECRET|43\.75|补课确认/u);
+  assert.equal(salary.find((r) => r[1] === "Teacher One")?.[3], 1);
+  assert.equal(salary.find((r) => String(r[1]).includes("国内小计"))?.[7], "缺少数据");
+  assert.equal(salary.find((r) => String(r[0]).includes("合计"))?.[7], "缺少数据");
+  assert.deepEqual(detail[1].slice(1, 4), [1, "可见课时", 1]);
+  assert.equal(detail[3][0], "Teacher One");
+  assert.deepEqual(String(detail[3][1]).split("、").sort(), ["Learner One", "Learner Two"]);
+  assert.equal(detail[3][2], 1);
+  assert.ok(detail[3].includes("未计入"));
+  assert.match(JSON.stringify(detail[3]), /来源冲突/u);
+  const xml = new TextDecoder().decode(buildPayrollXlsx(input));
+  assert.match(xml, /autoFilter ref="A3:[A-Z]4"/);
+  assert.match(xml, /SUBTOTAL\(109,C4:C4\)/);
+  assert.equal(payrollXlsxFilename(input.month, input.exportMode, input.evidence.dataThrough), "2026年09月教师薪资表_月中核对_截至2026-09-20.xlsx");
+  assert.throws(() => buildPayrollXlsx({ ...input, rows: base.rows }), /月中/);
+  assert.throws(() => buildPayrollXlsx({ ...input, template: undefined }), /月中/);
+  assert.throws(() => buildPayrollXlsx({ ...input, generatedAt: "2026-09-19T21:00:00.000Z" }), /昨日|截止/);
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence: { ...input.evidence, dataThrough: "2026-09-14" } }), /截止/);
+});
+
+test("worksheet exports all twelve closed months with independent teacher, conversion and monthly totals", async () => {
+  const base = salaryInput();
+  for (let m = 1; m <= 12; m++) {
+    const month = `2026-${String(m).padStart(2, "0")}`;
+    const date = new Date(Date.UTC(2026, m, 0)).toISOString().slice(0, 10);
+    const evidence = { ...base.evidence!, dataThrough: date, provisional: false,
+      lessons: base.evidence!.lessons.map((r) => ({ ...r, lessonDate: date })),
+      schedules: base.evidence!.schedules.map((r) => ({ ...r, lessonDate: date })) };
+    const input = { ...base, evidence, month, generatedAt: "2027-01-01T01:00:00.000Z", template: { NZD: 3.25 },
+      rows: [{ ...base.rows[0], month, teacherName: `Updated ${month}` }] };
+    const [sheet] = await sheets(input);
+    assert.equal(sheet.rows[0][0], `2026年${m}月薪资统计表`);
+    assert.equal(sheet.rows.find((r) => r[1] === `Updated ${month}`)?.[7], 43.75);
+    assert.equal(sheet.rows.find((r) => r[0] === "本月总计（人民币元）")?.[7], 142.19);
+  }
+});
+
 test("template keeps one worksheet, group formulas, current notes, leading zeros and explicit conversion", async () => {
   const source = salaryInput();
   const row = { ...source.rows[0], bankAccount: "0012345", bankName: "Synthetic Bank", section: "Tier One",
