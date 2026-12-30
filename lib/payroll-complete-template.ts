@@ -1,6 +1,9 @@
 import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { payrollStudentDetails } from "./payroll-complete-hours";
+import { payrollBranchDrafts } from "./payroll-branch-review";
 import { teacherSalarySheet } from "./payroll-teacher-sheet";
+import { format as f } from "./payroll-sheet-format";
+import { issueLabels } from "./payroll-sheet-editor";
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollExportRow, PayrollWorkbookExport } from "@/lib/payroll-export";
 import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
@@ -107,15 +110,18 @@ export type SalaryTeacher = ReturnType<typeof salaryTeachers>[number];
 type SalaryPay = NonNullable<SalaryTeacher["pay"]>;
 
 function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord[][]) {
+  const drafts = payrollBranchDrafts(input.evidence!.lessons, input.evidence!.schedules);
   const byTeacher = new Map(input.rows.map((row) => [row.teacherKey, row]));
   const teachers = groups.map((records) => {
     const row = byTeacher.get(records[0].teacherKey);
     byTeacher.delete(records[0].teacherKey);
     const pay = checkedSalary(row, records);
-    const students = payrollStudentDetails(records).map(({ name, hours, sourceKey, group }) => ({
-      name, hours, sourceKey, note: issues(group, Boolean(pay?.branchReview)),
+    const draft = row?.teacherId ? drafts.get(row.teacherId) : undefined;
+    const details = payrollStudentDetails(records, draft?.candidates ? draft.keys : undefined);
+    const students = details.map(({ name, hours, sourceKey, group, excluded }) => ({
+      name, hours, sourceKey, excluded, note: issues(group, Boolean(pay?.branchReview)),
     }));
-    return { name: pay?.teacherName ?? records[0].teacherName, students, pay };
+    return { key: records[0].teacherKey, name: pay?.teacherName ?? records[0].teacherName, students, pay };
   }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
   if ([...byTeacher.values()].some((row) => row.paymentMode === "payable" || (row.sourceHours ?? 0) > 0)) {
     throw new Error("缺少老师角色课时。");
@@ -315,12 +321,60 @@ function sourceSheet(input: PayrollWorkbookExport, records: CompleteHourRecord[]
   return { name: "数据说明", rows, widths, merges: ["A1:F1"], rowHeights };
 }
 
+function draftLabel(excluded: boolean, state?: "included" | "excluded" | "absent") {
+  if (!state || state === "absent") return "暂无草稿";
+  return excluded || state === "excluded" ? "未计入" : "已计入";
+}
+
+function issueText(issues: readonly string[] = []) {
+  const labels = Object.entries(issueLabels).filter(([key]) => issues.includes(key)).map(([, label]) => label);
+  return labels.join("、") || "待审核";
+}
+
+function reviewSheet(teachers: SalaryTeacher[], input: PayrollWorkbookExport) {
+  const pending = teachers.filter((teacher) => !teacher.pay);
+  if (!pending.length) return null;
+  const period = monthlyHourCoverage(input.month, input.evidence!.dataThrough, input.evidence!.provisional);
+  const rows: Cell[][] = [];
+  const amounts: (number | null)[] = [];
+  for (const teacher of pending) {
+    const flags = input.review?.get(teacher.key);
+    teacher.students.forEach((student, index) => {
+      const flag = flags?.[index];
+      if (flag && flag.sourceKey !== student.sourceKey) throw new Error("教师课时明细已变化，请刷新工作表。");
+      const draft = draftLabel(student.excluded, flag?.draft);
+      amounts.push(student.hours);
+      rows.push([cell(teacher.name, f.text), cell(student.name, f.text), cell(student.hours ?? missing, f.hours),
+        cell(draft, draft === "已计入" ? f.text : f.missing), cell(issueText(flag?.issues), f.memo),
+        cell(student.note, f.muted)]);
+    });
+  }
+  const last = rows.length + 3;
+  const visible = completeHourSum(amounts);
+  const columns = ["教师姓名", "学生姓名", "来源课时", "课时计入草稿", "工作表待核项", "课时来源说明"];
+  const widths = [29, 38, 16, 20, 42, 58];
+  const data = [
+    [cell(`${period.start} 至 ${period.end} · 待核对课时已在主表列出，请勿重复计入工资`, f.heading)],
+    [cell("可见明细", f.bold), calculated(`SUBTOTAL(103,A4:A${last})`, rows.length, f.bold), cell("可见课时", f.bold),
+      calculated(`IF(SUBTOTAL(102,C4:C${last})=B2,ROUND(SUBTOTAL(109,C4:C${last}),4),"${missing}")`, visible ?? missing, f.hours)],
+    header(columns, f.heading), ...rows,
+  ];
+  const rowHeights = fitRows(data, widths.map((w) => w * 0.68), 30);
+  rowHeights.set(1, 36);
+  return { name: "待核对明细", rows: data, widths, rowHeights, freezeRows: 3, filterRow: 3,
+    merges: ["A1:F1"], printA4: true, landscape: true };
+}
+
 export function completeHoursSheets(input: PayrollWorkbookExport, year: number, month: number) {
   if (!input.evidence) throw new Error("完整课时表缺少双源快照。");
   const records = completeHourRecords(input.evidence, input.month);
   const groups = teacherGroups(records);
   if (input.exportMode === "salary_month" && input.template) {
-    return [teacherSalarySheet(salaryTeachers(input, groups), year, month, input.template)];
+    const teachers = salaryTeachers(input, groups);
+    const cutoff = input.evidence.provisional ? input.evidence.dataThrough ?? undefined : undefined;
+    const main = teacherSalarySheet(teachers, year, month, cutoff ? {} : input.template, cutoff);
+    const review = reviewSheet(teachers, input);
+    return review ? [main, review] : [main];
   }
   const main = input.exportMode === "salary_month" ? salarySheet(input, groups, year, month) : mainSheet(groups, year, month);
   const sheets = [main, detailSheet(groups), rawSheet(records), sourceSheet(input, records, groups, year, month)];

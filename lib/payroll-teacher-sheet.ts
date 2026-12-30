@@ -73,7 +73,7 @@ function heightFor(row: Cell[]) {
 
 function teacherBlock(book: Book, teacher: SalaryTeacher, pay: Pay, index: number) {
   const details = [...teacher.students];
-  if (pay.hourAdjustment) details.push({ name: "计薪课时调整", note: pay.hourAdjustment.reason, hours: pay.hourAdjustment.hours, sourceKey: "" });
+  if (pay.hourAdjustment) details.push({ name: "计薪课时调整", note: pay.hourAdjustment.reason, hours: pay.hourAdjustment.hours, sourceKey: "", excluded: false });
   const start = book.rows.length + 1;
   const end = start + details.length - 1;
   const color = pay.currency === "CNY" ? [f.pink, f.orange, f.cyan, f.green][(index - 1) % 4] : f.overseas;
@@ -93,14 +93,14 @@ function teacherBlock(book: Book, teacher: SalaryTeacher, pay: Pay, index: numbe
   if (end > start) for (const col of "ABGHJKLM") book.merges.push(`${col}${start}:${col}${end}`);
 }
 
-function conversion(book: Book, code: "AUD" | "NZD", subtotal: number, amount: number, rate?: number) {
+function conversion(book: Book, code: "AUD" | "NZD", subtotal: number, amount: number | null, rate?: number) {
   const n = book.rows.length + 1;
   const row = blank();
   row[1] = cell(`${code} 折人民币`, f.bold);
   row[6] = cell(rate ?? missing, f.fx);
-  const units = Math.round(amount * 100) * Math.round((rate ?? 0) * 1e6);
+  const units = Math.round((amount ?? 0) * 100) * Math.round((rate ?? 0) * 1e6);
   if (!Number.isSafeInteger(units + 500000)) throw new Error("折算金额过大。");
-  const value = !amount ? 0 : rate ? Math.floor((units + 500000) / 1e6) / 100 : missing;
+  const value = amount === null ? missing : !amount ? 0 : rate ? Math.floor((units + 500000) / 1e6) / 100 : missing;
   row[7] = formula(`IF(ISNUMBER(H${subtotal}),IF(H${subtotal}=0,0,IF(AND(ISNUMBER(G${n}),G${n}>0),ROUND(H${subtotal}*G${n},2),"${missing}")),"${missing}")`, value, f.converted);
   row[8] = cell(`1 ${code} 兑人民币`, f.memo);
   book.add(row, 36.5);
@@ -128,6 +128,11 @@ function sectionAmounts(book: Book, teachers: SalaryTeacher[], code: keyof typeo
   return { count, cents, units };
 }
 
+function lockedAmount(row: Cell[], count: number, cents: number, pending: boolean) {
+  if (pending) row[8] = cell(count ? "仅含已锁定教师" : "暂无已锁定工资", f.memo);
+  return !count && pending ? null : cents / 100;
+}
+
 function region(book: Book, teachers: SalaryTeacher[], code: keyof typeof regions, rates: SalaryRates) {
   sectionHeading(book, code);
   const start = book.rows.length + 1;
@@ -136,10 +141,11 @@ function region(book: Book, teachers: SalaryTeacher[], code: keyof typeof region
   const row = blank();
   row[1] = cell(`${regions[code][0]}小计（${code}）`, f.bold);
   row[3] = count ? sum(`D${start}:D${end}`, end - start + 1, units / 10000, 4, f.totalHours) : cell(0, f.totalHours);
-  row[5] = formula(`H${end + 1}`, cents / 100, f.total);
-  row[7] = count ? sum(`H${start}:H${end}`, count, cents / 100, 2, f.total) : cell(0, f.total);
+  const amount = lockedAmount(row, count, cents, teachers.some((teacher) => !teacher.pay));
+  row[5] = formula(`H${end + 1}`, amount ?? missing, f.total);
+  row[7] = count ? sum(`H${start}:H${end}`, count, cents / 100, 2, f.total) : cell(amount ?? missing, f.total);
   const subtotal = book.add(row, 36.5);
-  const converted = code === "CNY" ? { ref: `H${subtotal}`, value: cents / 100 } : conversion(book, code, subtotal, cents / 100, rates[code]);
+  const converted = code === "CNY" ? { ref: `H${subtotal}`, value: amount ?? missing } : conversion(book, code, subtotal, amount, rates[code]);
   book.add([], code === "CNY" ? 31.5 : 29);
   return { converted, hours: units / 10000, ref: `D${subtotal}` };
 }
@@ -163,34 +169,38 @@ function pendingRows(book: Book, pending: SalaryTeacher[]) {
   return { ref: `D${n}`, hours: total };
 }
 
-function totalRow(book: Book, regions: ReturnType<typeof region>[], pending: ReturnType<typeof pendingRows>) {
-  const parts = pending ? [...regions, pending] : regions;
-  const hours = completeHourSum(parts.map((item) => item.hours));
-  const row = blank();
-  row[0] = cell("本月总计（人民币元）", f.heading);
-  row[3] = sum(parts.map((item) => item.ref).join(","), parts.length, hours ?? missing, 4, f.totalHours);
+function convertedSum(regions: ReturnType<typeof region>[]) {
   const paid = regions.map((r) => r.converted);
   const cents = paid.reduce((s, c) => s + (typeof c.value === "number" ? Math.round(c.value * 100) : 0), 0);
   if (!Number.isSafeInteger(cents)) throw new Error("折算合计超出安全范围。");
   const converted = paid.every((c) => typeof c.value === "number") ? cents / 100 : missing;
-  row[7] = pending ? cell(missing) : sum(paid.map((c) => c.ref).join(","), paid.length, converted, 2, f.total);
-  row[8] = cell(pending ? "含待核对课时，整月金额未齐" : "", f.memo);
+  return sum(paid.map((c) => c.ref).join(","), paid.length, converted, 2, f.total);
+}
+
+function totalRow(book: Book, regions: ReturnType<typeof region>[], pending: ReturnType<typeof pendingRows>, cutoff?: string) {
+  const parts = pending ? [...regions, pending] : regions;
+  const hours = completeHourSum(parts.map((item) => item.hours));
+  const row = blank();
+  row[0] = cell(cutoff ? "截至当日课时合计" : "本月总计（人民币元）", f.heading);
+  row[3] = sum(parts.map((item) => item.ref).join(","), parts.length, hours ?? missing, 4, f.totalHours);
+  row[7] = pending || cutoff ? cell(missing) : convertedSum(regions);
+  row[8] = cell(cutoff ? "月中核对，不用于付款" : pending ? "含待核对课时，整月金额未齐" : "", f.memo);
   const n = book.add(row, 42);
   book.merges.push(`A${n}:C${n}`);
   return hours;
 }
 
-export function teacherSalarySheet(teachers: SalaryTeacher[], year: number, month: number, rates: SalaryRates) {
+export function teacherSalarySheet(teachers: SalaryTeacher[], year: number, month: number, rates: SalaryRates, cutoff?: string) {
   for (const rate of [rates.AUD, rates.NZD]) {
     if (rate !== undefined && (!(rate > 0) || !Number.isSafeInteger(Math.round(rate * 1e6)) || Math.round(rate * 1e6) / 1e6 !== rate)) {
       throw new Error("汇率须为正数，最多六位小数。");
     }
   }
   const book = bookRows();
-  book.title(`${year}年${month}月薪资统计表`, true);
+  book.title(`${year}年${month}月薪资统计表${cutoff ? ` · 月中核对（截至 ${cutoff}）` : ""}`, true);
   const subtotals = (["CNY", "AUD", "NZD"] as const).map((code) => region(book, teachers, code, rates));
   const pending = teachers.filter((t) => !t.pay);
-  const hours = totalRow(book, subtotals, pendingRows(book, pending));
+  const hours = totalRow(book, subtotals, pendingRows(book, pending), cutoff);
   const head = book.add([cell("教务宝教师课时核对图", f.bold), cell(null), cell(null), cell(null), cell("本月核对", f.bold)], 29);
   const summary = [`${year} 年 ${month} 月 · 教师课时核对`, `已锁定 ${teachers.length - pending.length} 位    待核对 ${pending.length} 位`, `合计 ${hours ?? missing} 小时（含已锁定调整）`];
   const artwork = book.add([cell(null), cell(null), cell(null), cell(null), cell(summary.slice(1).join("\n"), f.memo)], 61.25);

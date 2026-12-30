@@ -1,6 +1,6 @@
 import { currentBranchReview, payrollBranchDrafts, type PayrollBranchReview } from "./payroll-branch-review";
 import type { PayrollHourAdjustment } from "@/lib/payroll-settlement";
-import { monthlyHourCoverage } from "@/lib/monthly-hour-period";
+import { monthlyHourCollectionPeriod, monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { teacherSheetArtwork, teacherSheetStyles } from "./payroll-sheet-format";
 import { completeHoursSheets, completeHoursStylesXml } from "@/lib/payroll-complete-template";
 import { createStoredOpenXmlZip, type OpenXmlPart } from "@/lib/openxml-xlsx";
@@ -128,8 +128,13 @@ export type PayrollExportEvidence = Readonly<{
   schedules: readonly PayrollExportScheduleEvidence[];
 }>;
 
+export type SalaryReview = ReadonlyMap<string, readonly {
+  sourceKey?: string; draft: "included" | "excluded" | "absent"; issues: readonly string[];
+}[]>;
+
 export type PayrollWorkbookExport = Readonly<{
   template?: SalaryRates;
+  review?: SalaryReview;
   month: string;
   generatedAt: string;
   exportMode?: "hours_only" | "hours_complete" | "salary_month";
@@ -254,6 +259,7 @@ function worksheetXml(input: Readonly<{
   widths: readonly number[];
   merges?: readonly string[];
   freezeRows?: number;
+  filterRow?: number;
   landscape?: boolean;
   printA4?: boolean;
   rowHeights?: ReadonlyMap<number, number>;
@@ -288,6 +294,7 @@ function worksheetXml(input: Readonly<{
   <sheetFormatPr defaultRowHeight="22"/>
   <cols>${columns}</cols>
   <sheetData>${rows}</sheetData>
+  ${input.filterRow ? `<autoFilter ref="A${input.filterRow}:${columnName(maxColumns)}${input.rows.length}"/>` : ""}
   ${merges}
   ${print}
 </worksheet>`;
@@ -398,7 +405,11 @@ function assertWorkbook(input: PayrollWorkbookExport) {
     if (input.exportMode === "salary_month" && (!input.evidence.revision || !input.evidence.projectionRevision)) {
       fail("教师薪资表缺少来源或映射版本。");
     }
-    if (coverage.provisional && (input.exportMode === undefined || input.exportMode === "salary_month")) fail("月中课时资料不能导出付款表。");
+    if (coverage.provisional && (input.exportMode === undefined || input.exportMode === "salary_month")) {
+      if (input.exportMode !== "salary_month" || !input.template || !input.evidence.provisional
+        || input.rows.some((row) => row.paymentMode !== "review_only")) fail("月中课时资料不能导出付款表。");
+      monthlyHourCollectionPeriod(input.month, generatedAt, coverage.end);
+    }
     integer(input.evidence.lessonRowCount, "消课来源行数", MAX_EVIDENCE_ROWS);
     integer(input.evidence.scheduleRowCount, "排课来源行数", MAX_EVIDENCE_ROWS);
     if (input.evidence.lessonRowCount !== input.evidence.lessons.length
@@ -1318,9 +1329,12 @@ export function buildPayrollXlsx(input: PayrollWorkbookExport) {
   return createStoredOpenXmlZip(packageParts(displayed, year, month));
 }
 
-export function payrollXlsxFilename(month: string, exportMode?: PayrollWorkbookExport["exportMode"]) {
+export function payrollXlsxFilename(month: string, exportMode?: PayrollWorkbookExport["exportMode"], cutoff?: string) {
   if (!MONTH.test(month)) fail("导出月份格式无效。");
-  if (exportMode === "salary_month") return `${month.slice(0, 4)}年${month.slice(5)}月教师薪资表.xlsx`;
+  if (exportMode === "salary_month") {
+    const suffix = cutoff ? `_月中核对_截至${monthlyHourCoverage(month, cutoff, true).end}` : "";
+    return `${month.slice(0, 4)}年${month.slice(5)}月教师薪资表${suffix}.xlsx`;
+  }
   if (exportMode === "hours_complete") return `${month.slice(0, 4)}年${month.slice(5)}月教务宝课时表_完整版.xlsx`;
   return `吟领教育-${month}-教务宝课时表.xlsx`;
 }
@@ -1331,7 +1345,8 @@ export function downloadPayrollExcel(input: PayrollWorkbookExport) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = payrollXlsxFilename(input.month, input.exportMode);
+  link.download = payrollXlsxFilename(input.month, input.exportMode,
+    input.evidence?.provisional ? input.evidence.dataThrough ?? undefined : undefined);
   document.body.appendChild(link);
   link.click();
   link.remove();

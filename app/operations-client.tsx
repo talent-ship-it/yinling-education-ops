@@ -108,7 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { branchBlockReason, currentBranchReview, payrollReviewRows, payrollTeachers, type PayrollBranchReview, type PayrollTeacher } from "@/lib/payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
-import type { PayrollExportRow, SalaryAnnotation, SalaryRates } from "@/lib/payroll-export";
+import type { PayrollExportRow, SalaryAnnotation, SalaryRates, SalaryReview } from "@/lib/payroll-export";
 import type { SheetState } from "./payroll-sheet";
 import { completeHourRecords, reviewSalaryAnnotations } from "@/lib/payroll-complete-hours";
 import { canPollAbsentPayrollMonth, createPayrollAbsentMonthWake, createPayrollWriteGuard, loadCommittedPayrollForExport, PAYROLL_ABSENT_ERROR_DELAY_MS, PAYROLL_ABSENT_POLL_DELAY_MS, payrollUndoFailure, payrollWriteRejection, PayrollWriteConflict, previousMelbournePayrollMonth } from "@/lib/payroll-month";
@@ -2058,6 +2058,11 @@ function payrollCurrencyLabel(currency: PayrollRow["currency"]) {
 
 function payrollDisplayKey(source: "persisted" | "automatic", id: string, ordinal: number) {
   return `${source}:${id}:${ordinal}`;
+}
+
+function payrollBankLabel(row: PayrollDisplayRow) {
+  if (row.currency === "AUD") return row.bankBsb?.trim() ? "BSB 已填写" : "BSB 待确认";
+  return row.bankName?.trim() || "银行待确认";
 }
 
 function maskAccount(value?: string) {
@@ -10092,9 +10097,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ? "该老师的教务宝课时或试听分类仍待核对，不能锁定或付款。"
         : null;
     };
+    const incompleteMonthReason = jiaowubaoCompletedLessonFeed?.provisional
+      ? "月中可以补填并保存，整月课时更新后才能锁定。"
+      : "该月份的教务宝双源资料尚未完整读取；请先完成同步并核对后再锁定。";
     const jiaowubaoPayrollLockBlockReason = (row: PayrollDisplayRow) => {
       if (!hasReadyJiaowubaoEvidenceForPayrollMonth || row.month !== activePayrollMonth) {
-        return "该月份的教务宝双源资料尚未完整读取；请先完成同步并核对后再锁定。";
+        return incompleteMonthReason;
       }
       const sourceBlockReason = jiaowubaoPayrollSourceLockBlockReason(row, jiaowubaoCompletedLessonFeed);
       if (sourceBlockReason) return sourceBlockReason;
@@ -10323,16 +10331,19 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     };
 
     const canExportSalary = canViewPayroll && canExportCurrentPayroll && hasReadyJiaowubaoEvidenceForPayrollMonth;
+    const cutoff = jiaowubaoCompletedLessonFeed?.provisional ? jiaowubaoCompletedLessonFeed.dataThrough : null;
+    const canExportSheet = canExportSalary || Boolean(canViewPayroll && canExportCurrentPayroll && cutoff);
     const exportsByMode = {
       hours_complete: { allowed: canExportCurrentPayroll, audit: "导出月度课时 XLSX" },
-      salary_month: { allowed: canExportSalary, audit: "导出教师工资表" },
+      salary_month: { allowed: canExportSheet, audit: cutoff ? "导出月中课时核对表" : "导出教师工资表" },
     };
     const loadSalarySummaries = async (salaryExport: boolean, payrollVersionAtStart: number) => {
       if (!salaryExport) return null;
       const saved = await loadCommittedPayrollForExport(fetch, payrollVersionAtStart, payrollState);
       return saved.filter((item): item is PayrollRow => !("kind" in item));
     };
-    const reviewedPayrollFeed = (mode: keyof typeof exportsByMode) => {
+    const reviewedPayrollFeed = (mode: keyof typeof exportsByMode, template?: SalaryRates) => {
+      if (mode === "salary_month" && !template && !canExportSalary) return null;
       if (!exportsByMode[mode].allowed || !jiaowubaoCompletedLessonFeed) {
         notify("该月份的教务宝双源资料尚未完整读取，不能导出完整版。");
         return null;
@@ -10343,9 +10354,9 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       }
       return jiaowubaoCompletedLessonFeed;
     };
-    const exportCurrentPayroll = async (mode: "hours_complete" | "salary_month" = "hours_complete", template?: SalaryRates) => {
+    const exportCurrentPayroll = async (mode: "hours_complete" | "salary_month" = "hours_complete", template?: SalaryRates, review?: SalaryReview) => {
       if (jiaowubaoCompletedLessonExportRunRef.current) return;
-      const reviewedFeed = reviewedPayrollFeed(mode);
+      const reviewedFeed = reviewedPayrollFeed(mode, template);
       if (!reviewedFeed) return;
       const salaryExport = mode === "salary_month";
       const { audit } = exportsByMode[mode];
@@ -10468,6 +10479,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             generatedAt: new Date().toISOString(),
             exportMode: mode,
             template: salaryExport ? template : undefined,
+            review,
             rows: exportRows,
             evidence: {
               revision: freshFeed.revision,
@@ -10570,15 +10582,25 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       addAudit("保存教师薪资工作表", `${activePayrollMonth} · ${payrollSheetState.edits.size} 位教师`, "blue");
       notify("工作表已保存，锁定需另行确认");
     };
-    const confirmSheetExport = (template: SalaryRates) => {
-      if (sheetDirty || !canExportSalary) return;
+    const confirmSheetExport = (template: SalaryRates, review: SalaryReview) => {
+      if (sheetDirty || !canExportSheet) return;
+      if (cutoff) {
+        requestConfirmation({
+          title: "导出月中核对表",
+          detail: `${activePayrollMonth}-01 至 ${cutoff} · 仅核对已结课课时。`,
+          items: ["包含全部教师和待核对明细，筛选不影响导出。", "不含工资或收款资料。整月更新后再核实并锁定。"],
+          confirmLabel: "确认导出核对表",
+          onConfirm: () => exportCurrentPayroll("salary_month", {}, review),
+        });
+        return;
+      }
       const rates = `1 AUD = ${template.AUD ?? "未填"} CNY，1 NZD = ${template.NZD ?? "未填"} CNY`;
       requestConfirmation({
         title: "导出教师工资表",
         detail: `${activePayrollMonth} · 导出整月，包含已锁定教师的工资和收款资料。`,
         items: [rates, "筛选不影响导出。未锁定仅列课时，不会发款。", "待核对或缺少所需汇率时，整月人民币合计标记为缺少数据。"],
         confirmLabel: "确认导出工资表",
-        onConfirm: () => exportCurrentPayroll("salary_month", template),
+        onConfirm: () => exportCurrentPayroll("salary_month", template, review),
       });
     };
 
@@ -10675,7 +10697,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             <PayrollSheet key={activePayrollMonth} feed={sheetFeed} rows={monthPayroll} teachers={payrollSourceTeachers}
               operator={sessionOperator} stamp={sheetStamp} state={payrollSheetState} setState={setPayrollSheetState}
               busy={jiaowubaoCompletedLessonExporting || jiaowubaoCompletedLessonSyncing || jiaowubaoCompletedLessonLoading || jiaowubaoCompletedLessonError || payrollUndoing}
-              canExport={canExportSalary} exportSheet={confirmSheetExport} save={savePayrollSheet}
+              canExport={canExportSheet} exportSheet={confirmSheetExport} save={savePayrollSheet}
               edit={editPayrollTeacher} lock={lockPayrollRow} block={jiaowubaoPayrollLockBlockReason} />
           </Suspense>
         )}
@@ -10912,7 +10934,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
                       <strong>
                         {maskAccount(selectedPayroll.bankAccount)}
                       </strong>
-                      <em>{selectedPayroll.bankName || "银行待确认"}</em>
+                      <em>{payrollBankLabel(selectedPayroll)}</em>
                     </span>
                   </div>
                   <div className="detail-section">
