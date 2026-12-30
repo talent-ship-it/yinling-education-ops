@@ -1,4 +1,4 @@
-import type { PayrollExportEvidence, PayrollExportLessonEvidence, PayrollExportScheduleEvidence, PayrollExportTeacherLink } from "@/lib/payroll-export";
+import type { PayrollExportEvidence, PayrollExportLine, SalaryAnnotation, PayrollExportLessonEvidence, PayrollExportScheduleEvidence, PayrollExportTeacherLink } from "@/lib/payroll-export";
 import { jiaowubaoCompletedLessonTeacherIdentityKey as teacherKey, scheduleMatchesGroup } from "@/lib/jiaowubao-completed-lesson-reconciliation";
 import { isJiaowubaoSharedTrialAccountLabel } from "@/lib/trial-operations";
 
@@ -176,13 +176,89 @@ function recordsForCalendar(schedules: readonly PayrollExportScheduleEvidence[],
   return records;
 }
 
-export function completeHourRecords(evidence: PayrollExportEvidence, month: string) {
+export function completeHourRecords(evidence: Pick<PayrollExportEvidence, "lessons" | "schedules">, month: string) {
   const lessonsByCalendar = indexLessons(evidence.lessons, month);
   const schedulesByCalendar = indexSchedules(evidence.schedules, month);
   const calendars = new Set([...lessonsByCalendar.keys(), ...schedulesByCalendar.keys()]);
   const records = [...calendars].flatMap((calendarId) => recordsForCalendar(schedulesByCalendar.get(calendarId) ?? [], lessonsByCalendar.get(calendarId) ?? []));
   return records.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time)
     || a.calendarId.localeCompare(b.calendarId) || a.eventKey.localeCompare(b.eventKey) || a.teacherKey.localeCompare(b.teacherKey) || a.role.localeCompare(b.role));
+}
+
+/** Bind editable display notes to an actual learner record, not the visible row index. */
+export function payrollStudentDetails(records: readonly CompleteHourRecord[]) {
+  return completeHourGroups(records, (item) => JSON.stringify([item.studentKey, item.trial])).map((group) => {
+    const credits = group.filter((item) => item.credit);
+    const hours = credits.length ? completeHourSum(credits.map((item) => item.hours)) : null;
+    const sourceKeys = [...new Set(group.flatMap((item) => item.lessons.map((lesson) => lesson.sourceKey)))].sort();
+    const { trial, studentName } = group[0];
+    const name = trial && !studentName.includes("（试听）") ? `${studentName}（试听）` : studentName;
+    return { sourceKey: sourceKeys[0], binding: { trial, sourceKeys }, name, hours, group };
+  }).filter((item) => item.hours !== 0);
+}
+
+function lessonEvent(sourceKey: string) {
+  return sourceKey.slice(0, sourceKey.lastIndexOf(":"));
+}
+
+function lessonRoster(lines: readonly PayrollExportLine[]) {
+  const groups = new Map<string, string[]>();
+  for (const line of lines) {
+    if (!line.evidenceOnly || !line.sourceKey) continue;
+    const event = lessonEvent(line.sourceKey);
+    const roster = groups.get(event) ?? [];
+    // Display notes mix course and class names. The worksheet binding tracks the actual trial group.
+    const member = line.sourceKey.replace(/^(jwb-open-api:lesson:[^:]+):[^:]+:([^:]+)$/u, "$1:$2");
+    roster.push(JSON.stringify([member, line.sourceMemberId, line.studentId, line.studentName,
+      line.studentMatch, line.studentKey, line.isTrial]));
+    groups.set(event, roster);
+  }
+  return new Map([...groups].map(([event, roster]) => [event, JSON.stringify(roster.sort())]));
+}
+
+function reviewGroups(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
+  const bySource = new Map<string, ReturnType<typeof payrollStudentDetails>[number]>();
+  const current = new Set(after.map((line) => line.sourceKey));
+  for (const detail of payrollStudentDetails(records)) {
+    if (detail.binding.sourceKeys.every((key) => current.has(key))) {
+      for (const key of detail.binding.sourceKeys) bySource.set(key, detail);
+    }
+  }
+  return { bySource, previous: lessonRoster(before), current: lessonRoster(after) };
+}
+
+function annotationTarget(entry: SalaryAnnotation, { bySource, previous, current }: ReturnType<typeof reviewGroups>) {
+  // Only the original worksheet knows which lessons belonged to a schedule-only trial.
+  const saved = entry.binding;
+  if (!saved || !saved.sourceKeys.every((key) => previous.has(lessonEvent(key)))) return;
+  const retained = saved.sourceKeys.filter((key) => current.has(lessonEvent(key)));
+  const target = bySource.get(retained[0]);
+  if (!target || target.binding.trial !== saved.trial) return;
+  if (retained.some((key) => bySource.get(key) !== target || previous.get(lessonEvent(key)) !== current.get(lessonEvent(key)))) return;
+  // A split, a merge with another old row, or a different roster needs explicit review.
+  const original = new Set(saved.sourceKeys);
+  if (target.binding.sourceKeys.some((key) => previous.has(lessonEvent(key)) && !original.has(key))) return;
+  if (previous.get(lessonEvent(entry.sourceKey)) !== current.get(lessonEvent(target.sourceKey))) return;
+  return target;
+}
+
+export function reviewSalaryAnnotations(
+  saved: { lines?: readonly PayrollExportLine[]; annotations?: readonly SalaryAnnotation[] },
+  lines: readonly PayrollExportLine[], records: readonly CompleteHourRecord[],
+) {
+  const groups = reviewGroups(saved.lines ?? [], lines, records);
+  const entries = (saved.annotations ?? []).map((entry) => ({ entry, target: annotationTarget(entry, groups) }));
+  const annotations: SalaryAnnotation[] = [];
+  const unmatchedAnnotations: SalaryAnnotation[] = [];
+  const counts = new Map<string, number>();
+  for (const { target } of entries) if (target) counts.set(target.sourceKey, (counts.get(target.sourceKey) ?? 0) + 1);
+  for (const { entry, target } of entries) {
+    if (target && counts.get(target.sourceKey) === 1) {
+      annotations.push({ ...entry, sourceKey: target.sourceKey, binding: target.binding });
+    }
+    else unmatchedAnnotations.push(entry);
+  }
+  return { annotations, unmatchedAnnotations };
 }
 
 export function completeHourAttendance(records: readonly CompleteHourRecord[]) {

@@ -28,6 +28,25 @@ test("payroll rows use occurrence-safe display keys and source-indexed mutations
   assert.doesNotMatch(source, /selectedPayrollId|setSelectedPayrollId/);
 });
 
+test("legacy review keeps verified student notes and requires consent to remove unmatched ones", async () => {
+  const source = await readFile(clientPath, "utf8");
+  const submit = source.slice(source.indexOf("const submitPayrollEdit ="), source.indexOf("const submitLp ="));
+  assert.ok(source.includes("reviewSalaryAnnotations("));
+  assert.ok(submit.includes("annotations: payrollDraft.annotations,"));
+  assert.ok(submit.includes('!data.has("discardUnmatchedAnnotations")'));
+  assert.ok(source.includes('name="discardUnmatchedAnnotations" required'));
+});
+
+test("a missing payroll snapshot leaves retry and discard reachable outside the sheet", async () => {
+  const source = await readFile(clientPath, "utf8");
+  const view = source.slice(source.indexOf("const sheetDirty ="), source.indexOf("<PayrollSheet key="));
+  assert.ok(view.includes("!sheetFeed"));
+  assert.ok(view.includes("重新读取快照"));
+  assert.ok(view.includes("放弃修改"));
+  assert.ok(view.includes('setPayrollSheetState({ stamp: "", edits: new Map() })'));
+  assert.ok(source.includes("[jiaowubaoCompletedLessonReadMonth, payrollReadAttempt]"));
+});
+
 test("editing a refreshed source requires an explicit adjustment decision", async () => {
   const source = await readFile(clientPath, "utf8");
   assert.match(source, /hourAdjustment: persisted\.hourAdjustment,/);
@@ -42,6 +61,8 @@ test("payroll export and locking fail closed on stale or missing current JWB evi
 
   assert.match(source, /const \[jiaowubaoCompletedLessonExporting, setJiaowubaoCompletedLessonExporting\] = useState\(false\)/);
   assert.match(source, /const exportCurrentPayroll = async \(mode: "hours_complete" \| "salary_month"/);
+  assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month", template\)/);
+  assert.match(source, /template: salaryExport \? template : undefined/);
   assert.match(source, /onConfirm: \(\) => exportCurrentPayroll\("salary_month"\)/);
   assert.match(source, /salaryExport && salaryNeedsReview\(row\)/);
   assert.match(source, /function salaryNeedsReview[\s\S]*row\.status !== "已锁定"/);
@@ -108,6 +129,9 @@ test("payroll mutation controls are disabled while a validated export is running
 
   assert.match(source, /disabled=\{jiaowubaoCompletedLessonExporting\}[\s\S]*onClick=\{\(\) => setModal\("payrollNew"\)\}/);
   assert.match(source, /disabled=\{jiaowubaoCompletedLessonExporting \|\| !hasReadyJiaowubaoEvidenceForPayrollMonth[\s\S]*onClick=\{lockAllReadyPayroll\}/);
-  assert.match(source, /className="secondary-button full"[\s\S]*disabled=\{jiaowubaoCompletedLessonExporting\}[\s\S]*setModal\("payrollEdit"\)/);
+  const editor = source.slice(source.indexOf("const editPayrollTeacher ="), source.indexOf("const sheetDirty ="));
+  assert.match(editor, /disabled=\{jiaowubaoCompletedLessonExporting \|\| options\?\.blocked\}/);
+  assert.match(editor, /onClick=\{\(\) => \{[\s\S]*setModal\("payrollEdit"\)/);
+  assert.match(source, /\{editPayrollTeacher\(selectedPayroll\)\}/);
   assert.match(source, /disabled=\{jiaowubaoCompletedLessonExporting \|\| Boolean\(jiaowubaoPayrollLockBlockReason\(selectedPayroll\)\)\}/);
 });

@@ -6,7 +6,7 @@
  * repository's strict XLSX reader validate every CRC and package part.
  */
 
-export type OpenXmlPart = Readonly<{ name: string; xml: string }>;
+export type OpenXmlPart = Readonly<{ name: string; xml: string | Uint8Array }>;
 
 const MAX_XLSX_BYTES = 32 * 1024 * 1024;
 const MAX_PARTS = 128;
@@ -124,7 +124,7 @@ export function createStoredOpenXmlZip(parts: readonly OpenXmlPart[]) {
     const fixedZipBytes = 30 + name.byteLength + 46 + name.byteLength;
     const remainingXmlBytes = MAX_XLSX_BYTES - projectedArchiveBytes - fixedZipBytes;
     if (remainingXmlBytes < 0 || part.xml.length > remainingXmlBytes) fail("XLSX 输出超过安全大小上限。");
-    const data = encoder.encode(part.xml);
+    const data = typeof part.xml === "string" ? encoder.encode(part.xml) : part.xml;
     if (name.byteLength > 65_535 || data.byteLength > MAX_XLSX_BYTES) fail("XLSX 文件超过安全大小上限。");
     projectedArchiveBytes += fixedZipBytes + data.byteLength;
     if (!Number.isSafeInteger(projectedArchiveBytes) || projectedArchiveBytes > MAX_XLSX_BYTES) {
