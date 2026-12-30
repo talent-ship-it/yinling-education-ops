@@ -195,34 +195,65 @@ export function payrollStudentDetails(records: readonly CompleteHourRecord[]) {
   }).filter((item) => item.hours !== 0);
 }
 
-// The last segment of a JWB lesson key is the member. An annotation can
-// describe the whole group, including learners other than its anchor member.
+function lessonEvent(sourceKey: string) {
+  return sourceKey.slice(0, sourceKey.lastIndexOf(":"));
+}
+
 function lessonRoster(lines: readonly PayrollExportLine[]) {
   const groups = new Map<string, string[]>();
   for (const line of lines) {
     if (!line.evidenceOnly || !line.sourceKey) continue;
-    const event = line.sourceKey.slice(0, line.sourceKey.lastIndexOf(":"));
+    const event = lessonEvent(line.sourceKey);
     const roster = groups.get(event) ?? [];
-    roster.push(JSON.stringify([line.sourceKey, line.sourceMemberId, line.studentId, line.studentName,
-      line.studentMatch, line.studentKey, line.isTrial]));
+    // Exclude just the calendar ID so a withdrawn lesson can match the same branch and members.
+    const member = line.sourceKey.replace(/^(jwb-open-api:lesson:[^:]+):[^:]+:([^:]+)$/u, "$1:$2");
+    roster.push(JSON.stringify([member, line.sourceMemberId, line.studentId, line.studentName,
+      line.studentMatch, line.studentKey, line.isTrial, /试听|测试/u.test(line.note ?? "")]));
     groups.set(event, roster);
   }
   return new Map([...groups].map(([event, roster]) => [event, JSON.stringify(roster.sort())]));
 }
 
-function annotationTargets(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
-  const oldGroups = lessonRoster(before);
-  const groups = lessonRoster(after);
+function retainedRosterTargets(targets: ReadonlyMap<string, string>, groups: ReadonlyMap<string, string>) {
+  const retained = new Map<string, string | null>();
+  for (const [key, target] of targets) {
+    const roster = groups.get(lessonEvent(key));
+    if (!roster || roster !== groups.get(lessonEvent(target))) continue;
+    const previous = retained.get(roster);
+    retained.set(roster, previous === undefined || previous === target ? target : null);
+  }
+  return retained;
+}
+
+function unchangedLessonTargets(
+  after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[],
+  oldGroups: ReadonlyMap<string, string>, groups: ReadonlyMap<string, string>,
+) {
   const current = new Set(after.map((line) => line.sourceKey));
   const targets = new Map<string, string>();
   for (const detail of payrollStudentDetails(records)) {
     if (!detail.sourceKey || !current.has(detail.sourceKey)) continue;
     for (const { sourceKey } of detail.group.flatMap((item) => item.lessons)) {
-      const event = sourceKey.slice(0, sourceKey.lastIndexOf(":"));
+      const event = lessonEvent(sourceKey);
       if (current.has(sourceKey) && oldGroups.has(event) && oldGroups.get(event) === groups.get(event)) {
         targets.set(sourceKey, detail.sourceKey);
       }
     }
+  }
+  return targets;
+}
+
+function annotationTargets(before: readonly PayrollExportLine[], after: readonly PayrollExportLine[], records: readonly CompleteHourRecord[]) {
+  const oldGroups = lessonRoster(before);
+  const groups = lessonRoster(after);
+  const targets = unchangedLessonTargets(after, records, oldGroups, groups);
+  const retained = retainedRosterTargets(targets, groups);
+  for (const line of before) {
+    if (!line.evidenceOnly || !line.sourceKey) continue;
+    const event = lessonEvent(line.sourceKey);
+    const roster = oldGroups.get(event);
+    const target = roster && retained.get(roster);
+    if (target && !groups.has(event)) targets.set(line.sourceKey, target);
   }
   return targets;
 }

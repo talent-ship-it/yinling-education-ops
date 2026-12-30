@@ -35,6 +35,48 @@ test("source refresh keeps only the same learner group and rebinds the first wor
   assert.deepEqual(rebound.annotations, [{ ...annotations[0], sourceKey: earlier[0].sourceKey }]);
 });
 
+test("withdrawn lesson moves the worksheet note only to an unchanged surviving roster", () => {
+  const evidence = fixture();
+  const pair = (calendarId: string) => ["1", "2"].map((memberId) => ({
+    ...evidence.lessons[0], calendarId, branchId: "1", memberId, studentId: `student-${memberId}`,
+    displayStudentName: `Learner ${memberId}`, sourceKey: `jwb-open-api:lesson:1:${calendarId}:${memberId}`,
+  }));
+  const first = pair("8");
+  const remaining = pair("9");
+  const schedules = ["8", "9"].map((calendarId) => ({ ...evidence.schedules[0], calendarId, sourceKey: `schedule-${calendarId}` }));
+  const lines = workbook({ ...evidence, lessons: [...first, ...remaining], schedules }).rows[0].lines;
+  const annotation = { sourceKey: first[0].sourceKey, grade: "Y10", note: "group note" };
+  const saved = { lines, annotations: [annotation] };
+  const current = { ...evidence, lessons: [...remaining].reverse(), schedules: schedules.slice(1) };
+  const next = workbook(current).rows[0].lines;
+  const records = completeHourRecords(current, "2026-09");
+  assert.deepEqual(reviewSalaryAnnotations(saved, next, records), {
+    annotations: [{ ...annotation, sourceKey: remaining[0].sourceKey }], unmatchedAnnotations: [],
+  });
+
+  const unmatched = { annotations: [], unmatchedAnnotations: [annotation] };
+  const currentOnly = reviewSalaryAnnotations({ ...saved, lines: lines.slice(0, 2) }, next, records);
+  assert.deepEqual(currentOnly, unmatched);
+  assert.deepEqual(reviewSalaryAnnotations(saved, [lines[1], ...next], records), unmatched);
+  for (const change of [{ studentId: "other" }, { studentName: "Other" }, { isTrial: true },
+    { note: "2026-09-15 · 16:00-18:00 · 试听" }, { sourceMemberId: "other" }]) {
+    const amended = { ...lines[3], ...change };
+    const previous = { ...saved, lines: [...lines.slice(0, 3), amended] };
+    assert.deepEqual(reviewSalaryAnnotations(previous, [next[1], amended], records), unmatched);
+  }
+  const duplicate = { ...annotation, sourceKey: remaining[0].sourceKey, grade: "Y11" };
+  const collision = reviewSalaryAnnotations({ lines, annotations: [annotation, duplicate] }, next, records);
+  assert.deepEqual(collision, { annotations: [], unmatchedAnnotations: [annotation, duplicate] });
+  const alternate = pair("10").map((lesson) => ({ ...lesson, courseTitle: "试听" }));
+  const split = { ...current, lessons: [...remaining, ...alternate], schedules: [schedules[1],
+    { ...schedules[1], calendarId: "10", sourceKey: "schedule-10", courseTitle: "试听" },
+  ] };
+  const splitLines = workbook(split).rows[0].lines;
+  const splitRecords = completeHourRecords(split, "2026-09");
+  assert.equal(new Set(splitRecords.map((record) => record.trial)).size, 2);
+  assert.deepEqual(reviewSalaryAnnotations({ ...saved, lines: [...lines.slice(0, 2), ...splitLines] }, splitLines, splitRecords), unmatched);
+});
+
 function fixture(): PayrollExportEvidence {
   return {
     revision: `sha256:${"a".repeat(64)}`, projectionRevision: `sha256:${"b".repeat(64)}`, publishedAt: "2026-10-02T00:00:00.000Z",
