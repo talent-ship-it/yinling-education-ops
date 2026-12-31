@@ -29,7 +29,7 @@ function noStore(payload: unknown, status = 200) {
   });
 }
 
-export async function GET(request?: Request) {
+export async function GET() {
   const cookieStore = await cookies();
   const resolved = await getCurrentDemoSession(cookieStore.get(DEMO_COOKIE_NAME)?.value);
   if (!("session" in resolved)) {
@@ -66,7 +66,7 @@ export async function GET(request?: Request) {
       managedExamStudents: managedExamSnapshot.students,
       managedExamSnapshot,
       managedTrialPaymentSnapshot,
-    }, request);
+    });
   } catch {
     const message = "Supabase 真实资料读取失败。";
     return noStore({ error: message }, 503);

@@ -110,7 +110,7 @@ export async function GET(request: NextRequest) {
       sources,
       ...(managedExamSnapshot ? { managedExamSnapshot } : {}),
       ...(managedTrialPaymentSnapshot ? { managedTrialPaymentSnapshot } : {}),
-    }, request);
+    });
   } catch {
     const message = "共享数据读取失败。";
     return noStore({ error: message }, 503);
@@ -190,7 +190,7 @@ export async function PUT(request: NextRequest) {
       actor: context.actor,
       scopeVersions,
     });
-    return privateJsonResponse({ row: filterOpsStateRows(saved, access)[0] }, request);
+    return privateJsonResponse({ row: filterOpsStateRows(saved, access)[0] });
   } catch (error) {
     if (error instanceof JiaowubaoPayrollAuthorityError) {
       return noStore({ error: "教务宝课时或老师、学生映射需要重新核对，请刷新后重试。" }, 409);
