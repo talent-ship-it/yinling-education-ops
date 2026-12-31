@@ -202,6 +202,24 @@ function validWorkbookEntries(overrides: Partial<Record<string, string>> = {}): 
 const errorCode = (code: XlsxReadError["code"]) =>
   (error: unknown) => error instanceof XlsxReadError && error.code === code;
 
+test("local references decode numeric XML characters once in the salary template title", async () => {
+  const { readLocalXlsx } = await import("../lib/xlsx-reader");
+  const sheet1 = `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is>
+    <t>2026&#24180;11&#x6708; &amp;#24180;</t></is></c></row></sheetData></worksheet>`;
+  const result = await readLocalXlsx(makeZip(validWorkbookEntries({ sheet1 })));
+  assert.equal(result.worksheets[1].rows[0].cells[0].value, "2026年11月 &#24180;");
+});
+
+test("local worksheet reads deflated data with the same validation and size limits", async () => {
+  const { readLocalXlsx } = await import("../lib/xlsx-reader");
+  const inputs = validWorkbookEntries().map((p) => ({ ...p, compression: "deflate" as const }));
+  const bytes = makeZip(inputs);
+  assert.deepEqual(await readLocalXlsx(bytes), readXlsx(bytes));
+  await assert.rejects(readLocalXlsx(bytes, { limits: { maxArchiveBytes: 100 } }), errorCode("archive_too_large"));
+  await assert.rejects(readLocalXlsx(makeZip(inputs.map((entry) =>
+    entry.name === "xl/workbook.xml" ? { ...entry, declaredUncompressedSize: 3 } : entry))));
+});
+
 test("reads workbook-order worksheets and row/column-order typed cells without evaluating formulas", () => {
   const workbook = readXlsx(makeZip(validWorkbookEntries()));
 

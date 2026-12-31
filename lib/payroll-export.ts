@@ -128,8 +128,14 @@ export type PayrollExportEvidence = Readonly<{
   schedules: readonly PayrollExportScheduleEvidence[];
 }>;
 
+/** Non-payment fields explicitly selected by the worksheet. */
+export type SalaryPreview = Readonly<{
+  currency?: "CNY" | "AUD" | "NZD"; rate?: number; tier?: string; grade?: string; reference?: boolean;
+  gradeReference?: boolean;
+}>;
 export type SalaryReview = ReadonlyMap<string, readonly {
   sourceKey?: string; draft: "included" | "excluded" | "absent"; issues: readonly string[];
+  preview?: SalaryPreview;
 }[]>;
 
 export type PayrollWorkbookExport = Readonly<{

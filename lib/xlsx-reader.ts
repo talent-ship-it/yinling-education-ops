@@ -1,8 +1,7 @@
-import { inflateRawSync } from "node:zlib";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 
 /**
- * A deliberately small XLSX reader for server-side imports.
+ * Shared worksheet reader. Neither the browser nor server executes formulas.
  *
  * It reads only the Open XML parts needed to turn worksheets into ordered cell
  * values.  It does not evaluate formulas, interpret styles, or attempt to
@@ -34,7 +33,7 @@ const DEFAULT_LIMITS = Object.freeze({
   maxCellsPerWorksheet: 1_000_000,
 });
 
-export type XlsxReadLimits = Readonly<typeof DEFAULT_LIMITS>;
+export type XlsxReadLimits = Readonly<Record<keyof typeof DEFAULT_LIMITS, number>>;
 
 /** Limits may only be lowered by a caller, never relaxed past the safe defaults. */
 export type XlsxReaderOptions = Readonly<{
@@ -143,6 +142,8 @@ const parser = new XMLParser({
   // We reject doctypes/entities before parsing.  Enabling the built-in entity
   // decoding still preserves normal spreadsheet strings such as `A & B`.
   processEntities: true,
+  // This parser also gates numeric XML references (e.g. &#24180; for 年) on this option.
+  htmlEntities: true,
 });
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -285,7 +286,7 @@ function locateEndOfCentralDirectory(bytes: Uint8Array) {
   fail("invalid_zip", "未找到有效的 XLSX ZIP 目录。");
 }
 
-function readArchive(bytes: Uint8Array, limits: XlsxReadLimits): Archive {
+function readArchive(bytes: Uint8Array, limits: XlsxReadLimits) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
     fail("invalid_input", "XLSX 输入必须是非空的字节数组。");
   }
@@ -415,23 +416,17 @@ function readArchive(bytes: Uint8Array, limits: XlsxReadLimits): Archive {
     const dataOffset = offset + localHeaderLength;
     requireBounds(bytes, dataOffset, entry.compressedSize);
     const compressed = bytes.subarray(dataOffset, dataOffset + entry.compressedSize);
-    let output: Uint8Array;
-    if (entry.compression === 0) {
-      output = compressed;
-    } else {
-      try {
-        output = inflateRawSync(compressed, { maxOutputLength: entry.uncompressedSize });
-      } catch {
-        fail("zip_decompression_failed", "XLSX ZIP 文件无法安全解压。");
-      }
-    }
-    if (output.byteLength !== entry.uncompressedSize || crc32(output) !== entry.crc32) {
-      fail("zip_integrity_check_failed", "XLSX ZIP 文件完整性校验失败。");
-    }
-    return output;
+    return { compressed, entry };
   }
 
-  return Object.freeze({ getEntry, readEntry });
+  return { getEntry, readPayload: readEntry };
+}
+
+function checkedEntry(entry: ZipEntry, output: Uint8Array) {
+  if (output.byteLength !== entry.uncompressedSize || crc32(output) !== entry.crc32) {
+    fail("zip_integrity_check_failed", "XLSX ZIP 文件完整性校验失败。");
+  }
+  return output;
 }
 
 function decodeXml(bytes: Uint8Array, partName: string) {
@@ -444,7 +439,8 @@ function decodeXml(bytes: Uint8Array, partName: string) {
   if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
     fail("unsafe_xml", `XLSX 部分 ${partName} 包含不允许的 DTD 或实体声明。`);
   }
-  const validation = XMLValidator.validate(xml);
+  const validation = typeof DOMParser === "undefined" ? XMLValidator.validate(xml)
+    : !new DOMParser().parseFromString(xml, "application/xml").querySelector("parsererror");
   if (validation !== true) fail("invalid_xml", `XLSX 部分 ${partName} 不是有效 XML。`);
   try {
     return parser.parse(xml);
@@ -700,12 +696,68 @@ function readWorksheet(
  * unsafe input fails closed with `XlsxReadError`.
  */
 export function readXlsx(input: Uint8Array, options?: XlsxReaderOptions): XlsxWorkbook {
+  // Node 22+. Keep synchronous server imports separate from native browser decompression.
+  const { inflateRawSync } = process.getBuiltinModule("node:zlib");
   const limits = resolveLimits(options);
-  const archive = readArchive(input, limits);
+  const { getEntry, readPayload } = readArchive(input, limits);
+  const archive: Archive = { getEntry, readEntry(path) {
+    const { entry, compressed } = readPayload(path);
+    let output = compressed;
+    if (entry.compression !== 0) {
+      try {
+        output = inflateRawSync(compressed, { maxOutputLength: entry.uncompressedSize });
+      } catch {
+        fail("zip_decompression_failed", "XLSX ZIP 文件无法安全解压。");
+      }
+    }
+    return checkedEntry(entry, output);
+  } };
   // Open Packaging Convention content types are mandatory for a real XLSX.
   readXmlPart(archive, "[Content_Types].xml", "Types");
   const sharedStrings = readSharedStrings(archive, limits);
   const targets = readWorksheetTargets(archive, limits);
   const worksheets = targets.map(({ name, target }) => readWorksheet(archive, target, name, sharedStrings, limits));
   return Object.freeze({ worksheets: Object.freeze(worksheets) });
+}
+
+async function expand(bytes: Uint8Array, size: number) {
+  const output = new Uint8Array(size);
+  const stream = new Blob([new Uint8Array(bytes)]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  const reader = stream.getReader();
+  let offset = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return output.subarray(0, offset);
+      if (offset + chunk.value.length > size) fail("archive_expands_too_large", "XLSX 解压大小超出声明。");
+      output.set(chunk.value, offset);
+      offset += chunk.value.length;
+    }
+  } finally {
+    await reader.cancel();
+  }
+}
+
+// Read only workbook metadata and worksheets. No attachments, macros, external resources or uploads.
+export async function readLocalXlsx(input: Uint8Array, options?: XlsxReaderOptions): Promise<XlsxWorkbook> {
+  const limits = resolveLimits(options);
+  const { getEntry, readPayload } = readArchive(input, limits);
+  const cache = new Map<string, Uint8Array>();
+  const archive: Archive = { getEntry, readEntry: (name) => cache.get(name) ?? fail("missing_required_part", "工作表缺少必要部分。") };
+  async function load(name: string) {
+    const { entry, compressed } = readPayload(name);
+    const bytes = entry.compression === 0 ? compressed : await expand(compressed, entry.uncompressedSize);
+    cache.set(name, checkedEntry(entry, bytes));
+  }
+  for (const name of ["[Content_Types].xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"]) await load(name);
+  readXmlPart(archive, "[Content_Types].xml", "Types");
+  if (getEntry("xl/sharedStrings.xml")) await load("xl/sharedStrings.xml");
+  const strings = readSharedStrings(archive, limits);
+  const worksheets = [];
+  for (const { name, target } of readWorksheetTargets(archive, limits)) {
+    await load(target);
+    worksheets.push(readWorksheet(archive, target, name, strings, limits));
+    cache.delete(target);
+  }
+  return { worksheets };
 }

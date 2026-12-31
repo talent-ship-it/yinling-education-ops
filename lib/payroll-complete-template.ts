@@ -3,9 +3,9 @@ import { payrollStudentDetails } from "./payroll-complete-hours";
 import { payrollBranchDrafts } from "./payroll-branch-review";
 import { teacherSalarySheet } from "./payroll-teacher-sheet";
 import { format as f } from "./payroll-sheet-format";
-import { issueLabels } from "./payroll-sheet-editor";
+import { issueLabels, validSheetRate } from "./payroll-sheet-editor";
 import { payrollSettlement } from "@/lib/payroll-settlement";
-import type { PayrollExportRow, PayrollWorkbookExport } from "@/lib/payroll-export";
+import type { PayrollExportRow, PayrollWorkbookExport, SalaryPreview } from "@/lib/payroll-export";
 import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
 
 type Value = string | number | null;
@@ -109,6 +109,21 @@ const missing = "缺少数据";
 export type SalaryTeacher = ReturnType<typeof salaryTeachers>[number];
 type SalaryPay = NonNullable<SalaryTeacher["pay"]>;
 
+function checkPreviewText({ tier = "", grade = "" }: SalaryPreview) {
+  if (tier.length > 80 || grade.length > 48) throw new Error("预填资料过长，请重新核对。");
+}
+function previewFields(value?: SalaryPreview): SalaryPreview | undefined {
+  if (!value) return;
+  checkPreviewText(value);
+  const { currency, rate, tier, grade, reference } = value;
+  if ((currency && !salaryRegions.some(([code]) => code === currency))
+    || (rate !== undefined && (!currency || !validSheetRate(String(rate))))) throw new Error("预填资料无效，请重新核对。");
+  return { currency, rate, tier, grade, reference, gradeReference: value.gradeReference };
+}
+
+function canPreview(row?: PayrollExportRow) {
+  return Boolean(row?.teacherId && row.teacherKey === `internal:${row.teacherId}`);
+}
 function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord[][]) {
   const drafts = payrollBranchDrafts(input.evidence!.lessons, input.evidence!.schedules);
   const byTeacher = new Map(input.rows.map((row) => [row.teacherKey, row]));
@@ -118,9 +133,14 @@ function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord
     const pay = checkedSalary(row, records);
     const draft = row?.teacherId ? drafts.get(row.teacherId) : undefined;
     const details = payrollStudentDetails(records, draft?.candidates ? draft.keys : undefined);
-    const students = details.map(({ name, hours, sourceKey, group, excluded }) => ({
-      name, hours, sourceKey, excluded, note: issues(group, Boolean(pay?.branchReview)),
-    }));
+    const flags = input.review?.get(records[0].teacherKey);
+    const eligible = !pay && canPreview(row);
+    const students = details.map(({ name, hours, sourceKey, group, excluded }, index) => {
+      const flag = flags?.[index];
+      const included = eligible && !excluded && sourceKey && flag?.sourceKey === sourceKey && flag.draft === "included";
+      return { name, hours, sourceKey, excluded, note: issues(group, Boolean(pay?.branchReview)),
+        preview: included ? previewFields(flag.preview) : undefined };
+    });
     return { key: records[0].teacherKey, name: pay?.teacherName ?? records[0].teacherName, students, pay };
   }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
   if ([...byTeacher.values()].some((row) => row.paymentMode === "payable" || (row.sourceHours ?? 0) > 0)) {
