@@ -1,6 +1,7 @@
+import { sameTeacherEvidence } from "./jiaowubao-completed-lesson-payroll-evidence";
 import { currentBranchReview } from "./payroll-branch-review";
-import { payrollAdjustmentReview, payrollSettlement, validHourAdjustment } from "./payroll-settlement";
-import { validSalaryAnnotations } from "./payroll-sheet-editor";
+import { payrollAdjustmentReview, payrollSettlement, validDetailRates, validHourAdjustment } from "./payroll-settlement";
+import { salaryBlockReason, validSalaryAnnotations, validSheetRate } from "./payroll-sheet-editor";
 import { isLessonDuration } from "./lesson-duration";
 import { meetingIdForOccurrenceValue } from "./bbb-analytics";
 import {
@@ -1223,7 +1224,8 @@ function assertPayrollSummary(summary: RecordValue) {
   }
   if (!PAYROLL_STATUSES.has(String(summary.status))) invalid("薪资状态不正确。");
   if (summary.bankBsb !== undefined && typeof summary.bankBsb !== "string") invalid("BSB 必须使用文本。");
-  if (!PAYROLL_CURRENCIES.has(String(summary.currency))) invalid("薪资币种不正确。");
+  const partial = summary.source === "jiaowubao-completed-lessons" && summary.status === "需核对" && summary.currency === undefined;
+  if (!partial && (typeof summary.currency !== "string" || !PAYROLL_CURRENCIES.has(summary.currency))) invalid("薪资币种不正确。");
 
   for (const field of ["lessons", "trialLessons", "amount"] as const) {
     if (typeof summary[field] !== "number" || !Number.isFinite(summary[field])) {
@@ -1242,11 +1244,14 @@ function assertPayrollSummary(summary: RecordValue) {
       invalid("薪资来源核对数值格式不正确。");
     }
   }
-  for (const field of ["sourceRevision", "sourceProjectionRevision"] as const) {
+  for (const field of ["sourceRevision", "sourceProjectionRevision", "sourceTeacherRevision"] as const) {
     if (summary[field] !== undefined
       && (typeof summary[field] !== "string" || !SHA256_PATTERN.test(summary[field] as string))) {
       invalid("薪资来源版本格式不正确。");
     }
+  }
+  if (summary.sourceTeacherRevision !== undefined && (!summary.sourceRevision || summary.source !== "jiaowubao-completed-lessons")) {
+    invalid("教师课时核对必须对应教务宝来源。");
   }
   if ((summary.sourceRevision === undefined) !== (summary.sourceProjectionRevision === undefined)) {
     invalid("薪资来源版本必须成对保存。");
@@ -1281,6 +1286,11 @@ function assertPayrollSummary(summary: RecordValue) {
   if (summary.annotations !== undefined && (!hasEvidenceOnlyLines || !validSalaryAnnotations(summary.annotations, lines))) {
     invalid("年级和备注须对应该教师本月的学生来源记录。");
   }
+  if (summary.zeroHourSourceKeys !== undefined && (!hasEvidenceOnlyLines || !Array.isArray(summary.zeroHourSourceKeys))) {
+    invalid("零课时记录须对应教务宝来源。");
+  }
+  const detailRates = summary.detailRates;
+  if (detailRates !== undefined && (!hasEvidenceOnlyLines || !validDetailRates(detailRates, lines))) invalid("明细时薪无效。");
   const adjustment = summary.hourAdjustment;
   if (adjustment !== undefined && (summary.source !== "jiaowubao-completed-lessons" || !hasEvidenceOnlyLines || !validHourAdjustment(adjustment))) {
     invalid("调整须对应教务宝教师课时，填写有效的增减课时和原因。");
@@ -1305,7 +1315,12 @@ function assertPayrollSummary(summary: RecordValue) {
       invalid("教务宝来源薪资只能使用一个默认课时费。");
     }
     const teacherRate = (summary.rateRange[0] as number | undefined) ?? 0;
-    const settlement = payrollSettlement(summary.teacherTotalHours, teacherRate, adjustment);
+    const settlement = payrollSettlement(summary.teacherTotalHours, partial ? 0 : teacherRate, adjustment, detailRates);
+    if (teacherRate && !validSheetRate(String(teacherRate))) invalid("教务宝时薪须为正数，最多两位小数。");
+    if (summary.status !== "需核对") {
+      const reason = salaryBlockReason(summary);
+      if (reason) invalid(reason);
+    }
     if (!settlement || summary.amount !== settlement.amount || summary.teacherTotalAmount !== settlement.amount) {
       invalid("教务宝来源薪资必须按调整后的计薪课时与默认课时费计算。");
     }
@@ -1351,13 +1366,20 @@ function assertRefreshedPayrollAdjustment(current: RecordValue, next: RecordValu
   }
 }
 
+function payrollSourceChanged(current: RecordValue, next: RecordValue) {
+  if (current.sourceRevision !== next.sourceRevision) return true;
+  if (sameTeacherEvidence(current, next)) return false;
+  return current.sourceProjectionRevision !== next.sourceProjectionRevision
+    || (current.sourceTeacherRevision !== undefined && current.sourceTeacherRevision !== next.sourceTeacherRevision);
+}
+
 function assertPayrollEvidenceTransition(current: RecordValue | undefined, next: RecordValue) {
   if (current?.source !== "jiaowubao-completed-lessons") return;
   if (current.source !== next.source || current.month !== next.month) {
     invalid("教务宝薪资不能更换来源或更改月份。");
   }
   // A new snapshot or mapping is re-projected by assertJiaowubaoPayrollAuthority before persistence.
-  if (current.sourceRevision !== next.sourceRevision || current.sourceProjectionRevision !== next.sourceProjectionRevision) {
+  if (payrollSourceChanged(current, next)) {
     assertRefreshedPayrollAdjustment(current, next);
     return;
   }
@@ -1367,17 +1389,35 @@ function assertPayrollEvidenceTransition(current: RecordValue | undefined, next:
   }
 }
 
+function repinnedApproval(current: RecordValue, next: RecordValue): RecordValue {
+  if (!sameTeacherEvidence(current, next)) return current;
+  const sourceProjectionRevision = next.sourceProjectionRevision;
+  const branchReview = currentBranchReview(current.branchReview, current)
+    ? { ...current.branchReview, sourceProjectionRevision } : current.branchReview;
+  return { ...current, sourceProjectionRevision, ...(branchReview !== undefined && { branchReview }) };
+}
+
 // Approval is a separate action. Locking may only add the reviewer, time and display note.
+function approvalSource(current: RecordValue, next: RecordValue) {
+  // A legacy row can acquire its first server-verified proof only on the exact old pair.
+  return current.source === "jiaowubao-completed-lessons" && current.sourceTeacherRevision === undefined && next.sourceTeacherRevision !== undefined
+    && current.sourceRevision === next.sourceRevision && current.sourceProjectionRevision === next.sourceProjectionRevision
+    ? { ...current, sourceTeacherRevision: next.sourceTeacherRevision } : repinnedApproval(current, next);
+}
+
+function hasPayrollTerms(next: RecordValue) {
+  return Array.isArray(next.lines) && !!next.lines.length && Array.isArray(next.rateRange) && Number(next.rateRange[0]) > 0;
+}
+
 function assertPayrollLockTransition(current: RecordValue | undefined, next: RecordValue) {
   if (next.status !== "已锁定") return;
   if (!current || current.status === "已锁定") invalid("请先保存修改并重新核对，再锁定薪资。");
   const withoutApproval = (row: RecordValue) => ({
     ...row, status: undefined, lockedBy: undefined, lockedAt: undefined, note: undefined,
   });
-  if (!same(withoutApproval(current), withoutApproval(next))) invalid("不能在锁定时同时修改薪资资料。");
-  if (next.source === "jiaowubao-completed-lessons" && (!Array.isArray(next.rateRange) || !(Number(next.rateRange[0]) > 0))) {
-    invalid("请先确认课时费。");
-  }
+  const original = approvalSource(current, next);
+  if (!same(withoutApproval(original), withoutApproval(next))) invalid("不能在锁定时同时修改薪资资料。");
+  if (next.source === "jiaowubao-completed-lessons" && !hasPayrollTerms(next)) invalid("请先确认课时费。");
 }
 
 function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, rows: readonly OpsStateRow[], context: OpsAccessContext) {
@@ -1422,7 +1462,7 @@ function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, 
         if (summary.source !== "jiaowubao-completed-lessons" || !currentBranchReview(summary.branchReview, summary)) {
           invalid("分校核实记录与本月薪资来源不一致。");
         }
-        if (!context.fullAdmin || (!same(existing?.branchReview, summary.branchReview) && summary.branchReview.reviewedBy !== context.actor)) {
+        if (!context.fullAdmin || (!same(existing && repinnedApproval(existing, summary).branchReview, summary.branchReview) && summary.branchReview.reviewedBy !== context.actor)) {
           forbidden("分校必须由当前管理员核实。");
         }
       }

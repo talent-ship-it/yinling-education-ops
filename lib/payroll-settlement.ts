@@ -25,12 +25,45 @@ export function payrollAdjustmentReview(
   return { action, sourceRevision: source.sourceRevision, sourceProjectionRevision: source.sourceProjectionRevision };
 }
 
+export type PayrollDetailRate = Readonly<{ sourceKey: string; hours: number; rate: number }>;
+
+export function validDetailRates(value: unknown, lines: readonly { sourceKey?: unknown }[]): value is PayrollDetailRate[] {
+  if (!Array.isArray(value) || value.length > lines.length) return false;
+  const keys = new Set(lines.map((line) => line.sourceKey));
+  return value.every((entry) => entry && typeof entry.sourceKey === "string" && keys.delete(entry.sourceKey)
+    && validPriceUnits(entry) && Object.keys(entry).every((key) => ["sourceKey", "rate", "hours"].includes(key)));
+}
+
+function validPriceUnits(entry: PayrollDetailRate) {
+  return typeof entry.rate === "number" && entry.rate > 0 && entry.rate < 1e9 && Number.isSafeInteger(scaled(entry.rate, 100))
+    && typeof entry.hours === "number" && entry.hours > 0 && Number.isSafeInteger(scaled(entry.hours, 10000));
+}
+
+export function detailRatesMatch(rates: readonly PayrollDetailRate[], groups: readonly {
+  sourceKey: string; hours: number | null; excluded: boolean;
+}[]) {
+  const hours = new Map(groups.filter((g) => !g.excluded).map((g) => [g.sourceKey, g.hours]));
+  return rates.every((entry) => hours.get(entry.sourceKey) === entry.hours && hours.delete(entry.sourceKey));
+}
+
+export function detailPrice(pay: { hourlyRate: number; detailRates?: readonly PayrollDetailRate[] }, key?: string) {
+  return pay.detailRates?.find((entry) => entry.sourceKey === key)?.rate ?? pay.hourlyRate;
+}
+
 /** Four decimal places for role hours and whole cents for rates. Round once per teacher. */
-export function payrollSettlement(sourceHours: number, rate: number, adjustment?: PayrollHourAdjustment) {
-  if (adjustment !== undefined && (!validHourAdjustment(adjustment) || sourceHours <= 0 || rate <= 0)) return null;
+export function payrollSettlement(sourceHours: number, rate: number, adjustment?: PayrollHourAdjustment,
+  rates: readonly PayrollDetailRate[] = []) {
+  if (adjustment !== undefined && (!validHourAdjustment(adjustment) || sourceHours <= 0 || rate <= 0 || rates.length)) return null;
   const units = scaled(sourceHours, 10000) + (adjustment ? scaled(adjustment.hours, 10000) : 0);
-  const product = units * scaled(rate, 100);
-  if (sourceHours < 0 || rate < 0 || units < 0 || !Number.isSafeInteger(units)
+  let remaining = units, product = 0;
+  for (const entry of rates) {
+    const quantity = scaled(entry.hours, 10000);
+    if (!(quantity > 0) || !(entry.rate > 0)) return null;
+    remaining -= quantity;
+    product += quantity * scaled(entry.rate, 100);
+  }
+  product += remaining * scaled(rate, 100);
+  if (sourceHours < 0 || rate < 0 || remaining < 0 || !Number.isSafeInteger(units)
     || !Number.isSafeInteger(product + 5000)) return null;
-  return { hours: units / 10000, amount: Math.floor((product + 5000) / 10000) / 100 };
+  return { hours: units / 10000, amount: rate ? Math.floor((product + 5000) / 10000) / 100 : 0 };
 }

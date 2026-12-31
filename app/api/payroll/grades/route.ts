@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 import { DEMO_COOKIE_NAME, getCurrentDemoSession } from "@/lib/demo-auth";
 import { hasFullAdminAccess, NIXON_COOKIE_NAME } from "@/lib/nixon-auth";
 import { melbourneHourDate } from "@/lib/monthly-hour-period";
-import { payrollGrades, readGradeRoster } from "@/lib/payroll-grades";
+import { gradeReviews, payrollGrades, readGradeRoster } from "@/lib/payroll-grades";
 import { callTencentDocsTool } from "@/lib/tencent-docs-smartsheet";
 
 export const dynamic = "force-dynamic";
@@ -72,7 +72,8 @@ export async function POST(request: Request) {
   try {
     const rows = await readRoster(process.env.TENCENT_DOCS_TOKEN?.trim() ?? "");
     if (month !== melbourneHourDate().slice(0, 7)) throw new Error("grade_month_changed");
-    return noStore({ month, grades: payrollGrades(body.pupils, rows) });
+    const grades = payrollGrades(body.pupils, rows);
+    return noStore({ month, grades, reviews: gradeReviews(body.pupils, rows, grades) });
   } catch {
     return noStore({ error: "腾讯总表暂时无法核对，未使用历史年级。" }, 503);
   }

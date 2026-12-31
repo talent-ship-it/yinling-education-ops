@@ -52,6 +52,70 @@ test("the server payroll precheck accepts a complete, reconciled source row", ()
   assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(summaryRow(projected), projected));
 });
 
+test("an all-zero teacher month cannot be approved by omitting the hidden source keys", () => {
+  const source = projection({ hours: 1 }, { teacher_hour: 0 });
+  const row = { ...summaryRow(source), month: "2026-09" };
+  const { sourceKey } = row.lines[0];
+  assert.equal(row.sourceHours, 0);
+  const annotations = [{ sourceKey, grade: "Y7", note: "" }];
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status: "需核对" }, source));
+  for (const status of ["可审核", "已锁定"]) {
+    for (const zeroHourSourceKeys of [undefined, [], [sourceKey]]) {
+      assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status, annotations, zeroHourSourceKeys }, source), /source_unverified/);
+    }
+  }
+});
+
+test("a teacher can lock a mixed month without grading a hidden zero-hour group", async () => {
+  const { initialSheetDraft, commitSheetEdits, salaryBlockReason } = await import("../lib/payroll-sheet-editor.ts");
+  const { completeHourRecords, payrollStudentDetails, payrollZeroHourSourceKeys } = await import("../lib/payroll-complete-hours.ts");
+  const source = projectJiaowubaoCompletedLessonRecords({
+    stateRows: [{ ...stateRows[0], payload: [...stateRows[0].payload, { id: "S2", name: "Student Two", jwbSourceRow: "702" }] }, stateRows[1]],
+    records: [lesson, { ...lesson, cal_id: 901, mem_id: 702, mem_title: "Student Two" }]
+      .map((item) => projectJiaowubaoCompletedLessonRecord(item, period)),
+    scheduleRecords: [schedule, { ...schedule, cal_id: 901, teacher_hour: 0 }]
+      .map((item) => projectJiaowubaoCompletedScheduleRecord(item, period)),
+  });
+  const month = "2026-09";
+  const records = completeHourRecords({ lessons: source.items, schedules: source.scheduleEvents }, month);
+  const details = payrollStudentDetails(records);
+  assert.deepEqual(details.map((item) => item.hours), [1]);
+  const lines = source.items.flatMap((item) => summaryRow({ ...source, items: [item] }).lines);
+  assert.deepEqual(lines.map((line) => line.hours), [1, 1]);
+  const [{ sourceKey, binding }] = details;
+  const zeroHourSourceKeys = payrollZeroHourSourceKeys(records);
+  assert.deepEqual(zeroHourSourceKeys, [lines.find((line) => line.sourceKey !== sourceKey).sourceKey]);
+  const version = { month, sourceRevision: "one", sourceProjectionRevision: "two", operator: "Approver" };
+  const original = { ...summaryRow(source), ...version, lines, teacherName: "Tutor One", id: "mixed", status: "需核对",
+    source: "jiaowubao-completed-lessons", rateRange: [], zeroHourSourceKeys };
+  const draft = { ...initialSheetDraft(original), currency: "AUD", rate: "30", tier: "B2", bankBsb: "001234", bankAccount: "002345",
+    annotations: [{ sourceKey, binding, grade: "Y7", note: "" }] };
+  const [saved] = commitSheetEdits([], [{ original, sourceIndex: null, draft, excluded: 0, branchRequired: false }], version);
+  assert.equal(saved.status, "可审核");
+  assert.equal(saved.amount, 30);
+  const locked = { ...saved, status: "已锁定" };
+  assert.equal(salaryBlockReason(locked), null);
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(locked, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, zeroHourSourceKeys: [sourceKey] }, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, annotations: [] }, source));
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, annotations: [{ ...draft.annotations[0], grade: "缺少数据" }] }, source));
+});
+
+test("detail rates and grades require the complete projected teacher group, not a pupil's hours", () => {
+  const source = projection({ hours: 2 });
+  const row = { ...summaryRow(source), month: "2026-09", status: "可审核" };
+  const sourceKey = row.lines[0].sourceKey;
+  const entry = { sourceKey, hours: 1, rate: 20 };
+  const annotations = [{ sourceKey, grade: "Y7", note: "", binding: { sourceKeys: [sourceKey], trial: false } }];
+  const valid = { ...row, detailRates: [entry], annotations };
+  assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary(valid, source));
+  for (const change of [{ hours: 2 }, { sourceKey: "unrelated" }, { rate: -1 }]) {
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...valid, detailRates: [{ ...entry, ...change }] }, source));
+  }
+  const bad = { ...annotations[0], binding: { sourceKeys: [sourceKey], trial: true } };
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...valid, annotations: [bad] }, source));
+});
+
 function historicalCandidate() {
   const source = projection({ branch_id: undefined, time_title: "14:00", hours: 2 }, { time_title: "14:00" });
   const row = { ...summaryRow(source), month: "2026-09", sourceHours: 1, trialLessons: 0, sourceLessonCount: 1,

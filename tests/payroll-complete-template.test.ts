@@ -201,6 +201,14 @@ async function sheets(input: PayrollWorkbookExport) {
   return result.worksheets.map((sheet) => ({ name: sheet.name, rows: sheet.rows.map((row) => row.cells.map((cell) => cell.value)) }));
 }
 
+test("unmatched hours can stay without a currency while payable exports still require a region", async () => {
+  const input = workbook(fixture());
+  const pending = { ...input, rows: input.rows.map((row) => ({ ...row, currency: undefined })) };
+  assert.ok((await sheets(pending))[0].rows.length > 0);
+  const salary = salaryInput();
+  assert.throws(() => buildPayrollXlsx({ ...salary, rows: [{ ...salary.rows[0], currency: undefined }] }), /币种/);
+});
+
 test("complete export preserves the four reference sheets and uses teacher role hours", async () => {
   const input = workbook(fixture());
   const result = await sheets(input);
@@ -316,6 +324,11 @@ test("historical branch-less rows can show only explicitly pending candidate ass
   assert.match(String(result[1].rows[1][2]), /关联待核对/u);
   assert.match(String(result[2].rows[1][7]), /关联待核对/u);
   assert.match(String(result[2].rows[1][12]), /分校来源缺失.*候选/u);
+  assert.match(JSON.stringify(result[3].rows), /全表分校缺失.*课节原始明细/u);
+  const partial = await sheets(workbook({ ...evidence, lessons: [evidence.lessons[0],
+    { ...evidence.lessons[0], calendarId: "cal-2", sourceKey: "lesson-2", branchId: "~" }] }));
+  assert.match(JSON.stringify(partial[3].rows), /部分分校缺失（1\/2/u);
+  assert.ok(partial[2].rows.some((row) => row[0] === "cal-2" && String(row[12]).includes("分校来源缺失")));
   const other = { ...evidence.lessons[0], sourceKey: "lesson-2", memberId: "member-2", studentId: "student-2", displayStudentName: "Learner Two", branchId: "~" };
   const grouped = await sheets(workbook({ ...evidence, lessons: [{ ...evidence.lessons[0], branchId: "~" }, other] }));
   for (const [sheet, column] of [[0, 2], [1, 2], [2, 7]]) {
@@ -422,6 +435,24 @@ test("partial months export the same four sheets with exact cutoff and blank sal
   for (const index of [4, 5, 7]) assert.ok(!result[0].rows[3][index]);
   assert.throws(() => buildPayrollXlsx({ ...input, exportMode: undefined }), /月中/u);
   assert.throws(() => buildPayrollXlsx(workbook({ ...evidence, dataThrough: "2026-09-14" })), /截止/u);
+});
+
+test("worksheet prices different groups by role hours and refuses forged detail totals", async () => {
+  const original = salaryInput();
+  const { lessons, schedules } = original.evidence!;
+  const other = { ...lessons[0], sourceKey: "third", calendarId: "c2", memberId: "m3", studentId: "s3", displayStudentName: "Third" };
+  const second = { ...schedules[0], sourceKey: "slot-2", calendarId: "c2" };
+  const input = workbook({ ...fixture(), lessons: [...lessons, other], schedules: [...schedules, second] });
+  const pay = { ...original.rows[0], lines: input.rows[0].lines, hourAdjustment: undefined, sourceHours: 2, payrollHours: 2, amount: 75,
+    detailRates: [{ sourceKey: "third", rate: 40, hours: 1 }] };
+  const sheet = { ...input, exportMode: "salary_month" as const, rows: [pay], template: { NZD: 3 } };
+  const [result] = await sheets(sheet);
+  assert.deepEqual(result.rows.find((r) => r[2] === "Third")?.slice(3, 6), [1, 40, 40]);
+  assert.equal(result.rows.find((r) => r[1] === "Teacher One")?.[7], 75);
+  for (const bad of [{ sourceKey: "second" }, { hours: 0.5 }]) {
+    const detailRates = [{ ...pay.detailRates[0], ...bad }];
+    assert.throws(() => buildPayrollXlsx({ ...sheet, rows: [{ ...pay, detailRates }] }));
+  }
 });
 
 function salaryInput(): PayrollWorkbookExport {

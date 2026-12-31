@@ -116,3 +116,74 @@ export function payrollGrades(pupils: Pupil[], rows: string[][]) {
     return compatible && validGrade(grade) ? grade : null;
   });
 }
+
+type Review = { row: number; reason: string; confidence: "低" | "中" };
+
+// Index only requested spellings. Bound both key generation and retained positions per key.
+function reviewKeys(name: string) {
+  const keys = [`name:${name}`];
+  const han = name.match(/\p{Script=Han}{2,}/u)?.[0];
+  if (name.length >= 2 && name.length <= 32) {
+    for (let i = 0; i < name.length; i++) keys.push(`edit:${name.slice(0, i)}*${name.slice(i + 1)}`);
+  }
+  if (han) keys.push(`han:${han}`);
+  return keys;
+}
+
+/** One-based sheet coordinates only. No roster values may enter the review response. */
+export function gradeReviews(pupils: Pupil[], rows: string[][], grades: (string | null)[]) {
+  const index = new Map<string, number[]>();
+  const queries = pupils.map((pupil, i) => {
+    const { name } = identity(pupil.name);
+    if (grades[i] !== null || !fullName(name)) return [];
+    const keys = reviewKeys(name);
+    if (/^\d+$/u.test(pupil.member)) keys.unshift(`id:${pupil.member}`);
+    for (const key of keys) index.set(key, []);
+    return keys;
+  });
+  if (!index.size) return pupils.map(() => []);
+  rows.forEach(([label, , , code], i) => {
+    const { name } = identity(label);
+    if (!fullName(name)) return;
+    const keys = reviewKeys(name);
+    if (code) keys.push(`id:${code}`);
+    for (const key of keys) {
+      const positions = index.get(key);
+      if (positions && positions.length < 3) positions.push(i + 2);
+    }
+  });
+  return queries.map((keys, i) => {
+    const found = new Map<number, Review>();
+    for (const key of keys) {
+      const positions = index.get(key)!;
+      for (const row of positions) {
+        if (!found.has(row)) found.set(row, reviewMatch(pupils[i], rows[row - 2], row, key, positions.length, index));
+        if (found.size === 3) return [...found.values()];
+      }
+    }
+    return [...found.values()];
+  });
+}
+
+function sameNameReason(index: Map<string, number[]>, name: string) {
+  return (index.get(`name:${name}`)?.length ?? 0) > 1 ? "重名" : "同名待核";
+}
+
+function reviewIdentity(pupil: Pupil, label: string, place: string) {
+  const target = identity(pupil.name);
+  const candidate = identity(label);
+  const location = place ? locations.get(normalize(place)) ?? "?" : "";
+  const compatible = samePlace([target.area, identity(pupil.original).area, candidate.area, location]);
+  return { target, candidate, compatible };
+}
+
+function reviewMatch(pupil: Pupil, cells: string[], row: number, key: string, count: number, index: Map<string, number[]>): Review {
+  const [label, place, , code] = cells;
+  const { target, candidate, compatible } = reviewIdentity(pupil, label, place);
+  const low = (reason: string): Review => ({ row, reason, confidence: "低" });
+  if (!compatible) return low("地区冲突或未知");
+  if (code && code !== pupil.member) return low("编号冲突");
+  if (candidate.name === target.name) return low(sameNameReason(index, target.name));
+  if (key.startsWith("id:")) return { row, reason: "编号相同，姓名不同", confidence: count === 1 ? "中" : "低" };
+  return low(key.startsWith("edit:") ? "姓名相差一字" : "中文名相同，疑似别名");
+}

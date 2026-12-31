@@ -19,13 +19,13 @@ test("grade lookup only sends distinct real learners and rejects stale, conflict
   assert.equal(gradeResponse(month, [pupil, pupil], { month, grades: [null, "Y7"] }).size, 0);
 });
 
-test("payroll grade endpoint checks elevation, current month and sheet version before returning only grade hints", () => {
+test("payroll grade endpoint checks elevation, current month and sheet version before returning only grades and review hints", () => {
   const route = readFileSync(new URL("../app/api/payroll/grades/route.ts", import.meta.url), "utf8");
   assert.match(route, /getCurrentDemoSession[\s\S]*if \(!hasFullAdminAccess[\s\S]*403[\s\S]*await readRoster\(/u);
   assert.match(route, /melbourneHourDate\(\)\.slice\(0, 7\)/u);
   assert.match(route, /private, no-store/u);
   assert.match(route, /modify_time !==/u);
-  assert.match(route, /return noStore\(\{ month, grades: payrollGrades\(/u);
+  assert.match(route, /const grades = payrollGrades\(body.pupils, rows\);\s+return noStore\(\{ month, grades, reviews: gradeReviews\(body.pupils, rows, grades\) \}\)/u);
   assert.doesNotMatch(route, /set_cell_value|console\.|request\.url/u);
 });
 

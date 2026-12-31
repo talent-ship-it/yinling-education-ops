@@ -1,5 +1,5 @@
 import { currentBranchReview, payrollBranchDrafts, type PayrollBranchReview } from "./payroll-branch-review";
-import type { PayrollHourAdjustment } from "@/lib/payroll-settlement";
+import type { PayrollDetailRate, PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import { monthlyHourCollectionPeriod, monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { teacherSheetArtwork, teacherSheetStyles } from "./payroll-sheet-format";
 import { completeHoursSheets, completeHoursStylesXml } from "@/lib/payroll-complete-template";
@@ -52,10 +52,13 @@ export type PayrollExportRow = Readonly<{
   teacherName: string;
   month: string;
   section: string;
-  currency: "CNY" | "AUD" | "NZD";
+  currency?: "CNY" | "AUD" | "NZD";
+  detailRates?: readonly PayrollDetailRate[];
   hourlyRate?: number;
   hourAdjustment?: PayrollHourAdjustment;
   branchReview?: PayrollBranchReview;
+  sourceProjectionRevision?: string;
+  sourceTeacherRevision?: string;
   bankBsb?: string;
   status: string;
   payrollHours: number;
@@ -108,6 +111,7 @@ export type PayrollExportEvidence = Readonly<{
   provisional?: boolean;
   revision: string | null;
   projectionRevision: string | null;
+  teacherRevisions?: ReadonlyMap<string, string>;
   publishedAt: string | null;
   lessonRowCount: number;
   scheduleRowCount: number;
@@ -473,7 +477,8 @@ function assertWorkbook(input: PayrollWorkbookExport) {
     if (teacherKeys.has(row.teacherKey)) fail("同一月份包含重复老师身份，不能导出。");
     teacherKeys.add(row.teacherKey);
     if (row.month !== input.month || !MONTH.test(row.month)) fail("薪资行月份与导出月份不一致。");
-    if (row.currency !== "CNY" && row.currency !== "AUD" && row.currency !== "NZD") fail("薪资币种无效。");
+    const pendingRegion = row.paymentMode === "review_only" && row.currency === undefined;
+    if (!pendingRegion && row.currency !== "CNY" && row.currency !== "AUD" && row.currency !== "NZD") fail("薪资币种无效。");
     if (row.paymentMode !== "payable" && row.paymentMode !== "review_only") fail("付款模式无效。");
     if (input.evidence && row.paymentMode === "payable" && row.sourceHours == null) {
       fail("缺失教务宝老师课时不能生成付款资料。");
@@ -546,10 +551,17 @@ function assertWorkbook(input: PayrollWorkbookExport) {
   return { year: Number(match[1]), month: Number(match[2]) };
 }
 
+function matchesTeacher(row: PayrollExportRow, evidence: PayrollExportEvidence) {
+  return row.teacherId && row.sourceTeacherRevision && /^sha256:[a-f0-9]{64}$/u.test(row.sourceTeacherRevision)
+    && row.sourceTeacherRevision === evidence.teacherRevisions?.get(row.teacherId);
+}
+
 function reviewedBranchLock(row: PayrollExportRow, month: string, evidence: PayrollExportEvidence) {
+  const local = matchesTeacher(row, evidence);
+  if (row.sourceTeacherRevision !== undefined && (!local || !row.sourceProjectionRevision)) return false;
   return row.status === "已锁定" && row.lockedBy?.trim() && row.lockedAt && row.month === month
     && currentBranchReview(row.branchReview, {
-      teacherId: row.teacherId, month, sourceRevision: evidence.revision, sourceProjectionRevision: evidence.projectionRevision,
+      teacherId: row.teacherId, month, sourceRevision: evidence.revision, sourceProjectionRevision: local ? row.sourceProjectionRevision : evidence.projectionRevision,
     });
 }
 
@@ -705,7 +717,7 @@ function mainSheet(input: PayrollWorkbookExport, year: number, month: number) {
       const hasPayableLines = payroll.paymentMode === "payable" && Boolean(student && !student.evidenceOnly);
       const rates = student ? [...student.rates] : [];
       const rate: CellValue = !hasPayableLines ? null : rates.length === 1 ? rates[0]! : "多个费率";
-      const moneyStyle = { CNY: 12, AUD: 13, NZD: 25 }[payroll.currency];
+      const moneyStyle = payroll.currency ? { CNY: 12, AUD: 13, NZD: 25 }[payroll.currency] : 5;
       rows.push([
         studentIndex === 0 ? numberCell(index + 1, pastel) : stringCell(null, pastel),
         studentIndex === 0 ? stringCell(payroll.teacherName, 4) : stringCell(null, 4),
@@ -1075,7 +1087,7 @@ function payrollReviewSheet(input: PayrollWorkbookExport) {
     const reviewOnly = payroll.paymentMode === "review_only";
     const sourceHours = payroll.sourceHours ?? null;
     const variance = sourceHours === null ? null : payroll.payrollHours - sourceHours;
-    const moneyStyle = { CNY: 12, AUD: 13, NZD: 25 }[payroll.currency];
+    const moneyStyle = payroll.currency ? { CNY: 12, AUD: 13, NZD: 25 }[payroll.currency] : 5;
     rows.push([
       stringCell(input.month), stringCell(payroll.teacherName), stringCell(payroll.section), stringCell(payroll.currency), stringCell(reviewOnly ? "需核对" : payroll.status),
       numberCell(reviewOnly ? 0 : payroll.payrollHours), numberCell(sourceHours), numberCell(reviewOnly ? null : variance),
