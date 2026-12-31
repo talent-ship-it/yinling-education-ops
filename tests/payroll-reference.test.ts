@@ -46,6 +46,15 @@ test("unlocked exports, contradictory student identities and teacher-wide price 
   assert.equal(sameName.get(target.id)?.rates.size, 0);
 });
 
+test("incomplete prior prices keep exact pair hints but cannot establish a uniform teacher rate", () => {
+  for (const value of [null, "待核实", 0]) {
+    const other = line(5, null, null, "Another", 1, value);
+    const hint = sheetReferences(period, [target], [], [], data([old, other])).get(target.id)!;
+    assert.equal(hint.rates.get("s"), 25);
+    assert.equal(hint.rate, undefined);
+  }
+});
+
 test("reject price reuse across students, trials, duplicate teachers, formula cells and conflicts", () => {
   for (const changed of [{ name: "Other" }, { trial: true }, { ambiguous: true }, { excluded: true }]) {
     const group = { ...target, detail: [{ ...record, ...changed }] };

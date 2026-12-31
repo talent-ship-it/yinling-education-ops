@@ -165,7 +165,7 @@ function candidate(row: Learner, children: Map<string, Learner | null>, blocked:
 function uniformRate(rates: Map<string, number>, count: number, file?: Prior) {
   if (rates.size !== count || new Set(rates.values()).size !== 1) return;
   const [rate] = rates.values();
-  if (file && [...file.pairs.values()].some((value) => value !== null && value !== rate)) return;
+  if (file && [...file.pairs.values()].some((value) => value !== rate)) return;
   return rate;
 }
 function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, master: Map<string, MasterStudent | null>, blocked: ReadonlySet<string>) {

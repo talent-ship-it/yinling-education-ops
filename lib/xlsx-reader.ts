@@ -571,11 +571,6 @@ function cellAddress(reference: string | undefined, inferredRow: number, previou
   return { reference: `${matched[1].toUpperCase()}${row}`, row, column };
 }
 
-function formulaText(value: unknown) {
-  const result = text(value);
-  return result === undefined || result === "" ? undefined : result;
-}
-
 function rawCellValue(cell: XmlRecord) {
   return text(cell.v);
 }
@@ -592,7 +587,7 @@ function parseCell(
   const rawType = attribute(cell, "t") ?? "n";
   const style = attribute(cell, "s");
   const styleIndex = style === undefined ? undefined : asNonNegativeInteger(style, "invalid_cell", "cell style");
-  const formula = formulaText(cell.f);
+  const formula = Object.hasOwn(cell, "f") ? text(cell.f) ?? "" : undefined;
   const rawValue = rawCellValue(cell);
   const base = {
     ...address,
