@@ -1,20 +1,26 @@
-import { gzipSync } from "node:zlib";
 import { NextResponse } from "next/server";
 
-export function privateJsonResponse(payload: unknown, request?: Request, status = 200) {
-  const json = JSON.stringify(payload);
-  const headers = new Headers({
-    "Cache-Control": "private, no-store",
-    "Content-Type": "application/json; charset=utf-8",
-    Vary: "Accept-Encoding",
+const CHUNK_BYTES = 256 * 1024;
+
+/**
+ * Streams plain JSON. Vercel rejects buffered responses over 4.5 MB, and Next.js
+ * strips a route's own Content-Encoding, so compression belongs to the platform.
+ */
+export function privateJsonResponse(payload: unknown) {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let offset = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(bytes.subarray(offset, offset + CHUNK_BYTES));
+      offset += CHUNK_BYTES;
+      if (offset >= bytes.length) controller.close();
+    },
   });
-  const acceptsGzip = request?.headers.get("accept-encoding")?.split(",").some((part) => {
-    const [name, ...options] = part.trim().toLowerCase().split(";");
-    return name === "gzip" && !options.some((option) => /^\s*q=0(?:\.0*)?\s*$/u.test(option));
+  return new NextResponse(body, {
+    headers: {
+      "Cache-Control": "private, no-store",
+      "Content-Type": "application/json; charset=utf-8",
+      Vary: "Accept-Encoding",
+    },
   });
-  if (acceptsGzip && Buffer.byteLength(json) >= 128 * 1024) {
-    headers.set("Content-Encoding", "gzip");
-    return new NextResponse(new Uint8Array(gzipSync(json)), { status, headers });
-  }
-  return new NextResponse(json, { status, headers });
 }
