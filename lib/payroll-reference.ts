@@ -8,14 +8,38 @@ type Learner = { name: string; sourceKey?: string; studentId?: string | null; id
 type Target = { id: string; name: string; teacherId?: string; detail: Learner[] };
 type History = { teacherId: string; month?: string; currency?: Region; status: string; lockedBy?: string;
   lockedAt?: string; section?: string; rateRange?: number[]; lines?: { studentId?: string | null; isTrial?: boolean }[] };
-export type MasterStudent = { id: string; name: string; importSource?: string; masterSourceKey?: string;
-  year?: unknown; importArchived?: boolean; jwbMatchStatus?: string };
+export type MasterStudent = { id: string; name: string; importSource?: string; importArchived?: boolean; jwbMatchStatus?: string };
 type Prior = { currency: Region; tier?: string; pairs: Map<string, number | null> };
 export type SalaryBasis = Map<string, Prior | null>;
 export type Suggestions = { currency?: Region; tier?: string; rate?: number; rates: Map<string, number>; grades: Map<string, string> };
 
 const key = (name: string) => name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 const learnerKey = (name: string) => key(name.replace(/（关联待核对）$/u, ""));
+type LessonIdentity = { displayStudentName: string | null; memberName: string | null; memberId: string; studentMatch: string; isTrial: boolean };
+export function gradeQueries(lessons: readonly LessonIdentity[]) {
+  const pupils = new Map<string, { name: string; original: string; member: string }>();
+  for (const lesson of lessons) {
+    const { displayStudentName: name, memberName: original, memberId: member } = lesson;
+    if (!name || !original || !member || lesson.isTrial || ["ambiguous", "trial_course_title"].includes(lesson.studentMatch)) continue;
+    if (/试听|共享|、/u.test(name + original)) continue;
+    pupils.set(JSON.stringify([name, original, member]), { name, original, member });
+  }
+  return [...pupils.values()];
+}
+export function gradeResponse(month: string, pupils: ReturnType<typeof gradeQueries>, data: { month?: string; grades?: unknown }) {
+  const values = data?.grades;
+  if (data?.month !== month || !Array.isArray(values) || values.length !== pupils.length) throw new Error("invalid_grade_response");
+  const result = new Map<string, string>();
+  const blocked = new Set<string>();
+  pupils.forEach((pupil, index) => {
+    const name = key(pupil.name), grade = clean(values[index], 48);
+    if (!grade || (result.has(name) && result.get(name) !== grade)) blocked.add(name);
+    else result.set(name, grade);
+  });
+  for (const name of blocked) result.delete(name);
+  return result;
+}
+
 function previous(month: string) {
   const date = new Date(`${month}-01T00:00:00Z`);
   date.setUTCMonth(date.getUTCMonth() - 1);
@@ -134,13 +158,6 @@ function rateFor(row: Learner, terms: ReturnType<typeof teacherTerms>) {
   if (locked.lines?.some((l) => Boolean(row.studentId) && l.studentId === row.studentId && l.isTrial === false)) return rates[0];
   return amount;
 }
-function masterGrade(row: Learner, index: Map<string, MasterStudent | null>) {
-  const student = row.studentId && index.get(row.studentId);
-  if (!student || student.importSource !== "master" || !student.masterSourceKey || student.importArchived
-    || student.jwbMatchStatus === "ambiguous" || key(student.name) !== learnerKey(row.name)) return;
-  return clean(student.year, 48);
-}
-
 function ambiguousNames(groups: Target[], students: MasterStudent[]) {
   const names = new Map<string, string>();
   const blocked = new Set<string>();
@@ -148,7 +165,10 @@ function ambiguousNames(groups: Target[], students: MasterStudent[]) {
     if (names.has(name) && names.get(name) !== id) blocked.add(name);
     names.set(name, id);
   };
-  for (const s of students) if (!s.importArchived) remember(key(s.name), s.id);
+  for (const s of students) {
+    if (!s.importArchived) remember(key(s.name), s.id);
+    if (s.jwbMatchStatus === "ambiguous") blocked.add(key(s.name));
+  }
   for (const group of groups) {
     for (const row of group.detail) {
       const id = row.studentId || row.identity;
@@ -168,14 +188,14 @@ function uniformRate(rates: Map<string, number>, count: number, file?: Prior) {
   if (file && [...file.pairs.values()].some((value) => value !== rate)) return;
   return rate;
 }
-function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, master: Map<string, MasterStudent | null>, blocked: ReadonlySet<string>) {
+function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, roster: ReadonlyMap<string, string> | undefined, blocked: ReadonlySet<string>) {
   const { currency, tier } = terms;
   const grades = new Map<string, string>(), rates = new Map<string, number>();
   const active = group.detail.filter((item) => !item.excluded);
   const children = uniqueBy(group.detail, (d) => learnerKey(d.name));
   for (const item of active) {
     if (!item.sourceKey || !candidate(item, children, blocked)) continue;
-    const grade = masterGrade(item, master);
+    const grade = clean(roster?.get(learnerKey(item.name)), 48);
     if (grade) grades.set(item.sourceKey, grade);
     const rate = rateFor(item, terms);
     if (rate && currency) rates.set(item.sourceKey, rate);
@@ -185,18 +205,18 @@ function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, master: 
 }
 
 /** Never mark a suggestion as reviewed, transfer a grade across months, or extrapolate a rate to new learners. */
-export function sheetReferences(month: string, groups: Target[], history: History[], students: MasterStudent[], file?: SalaryBasis) {
+export function sheetReferences(month: string, groups: Target[], history: History[], students: MasterStudent[], file?: SalaryBasis,
+  roster?: ReadonlyMap<string, string>) {
   const prior = previous(month);
   const previousRows = uniqueBy(history.filter((r) => r.month === prior), (r) => r.teacherId);
   const names = uniqueBy(groups, (group) => key(group.name));
   const blocked = ambiguousNames(groups, students);
-  const master = uniqueBy(students, (student) => student.id);
   const result = new Map<string, Suggestions>();
   for (const group of groups) {
     if (!group.teacherId || group.id !== `internal:${group.teacherId}`) continue;
     const name = key(group.name);
     const terms = teacherTerms(previousRows.get(group.teacherId), names.get(name) ? file?.get(name) : undefined);
-    const hints = suggest(group, terms, master, blocked);
+    const hints = suggest(group, terms, roster, blocked);
     if (group.detail.some((item) => !item.excluded) && (hints.currency || hints.grades.size)) result.set(group.id, hints);
   }
   return result;

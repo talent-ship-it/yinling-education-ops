@@ -18,7 +18,7 @@ const data = (lines: XlsxRow[]) => referenceRows(period, [...head, ...lines]);
 
 test("teacher and student references are scoped to one prior month, never old grades or bank cells", () => {
   const basis = data([old]);
-  const info = sheetReferences(period, [target], [], [master], basis).get(target.id)!;
+  const info = sheetReferences(period, [target], [], [master], basis, new Map([["student a", "Year 10"]])).get(target.id)!;
   assert.equal(info.currency, "CNY");
   assert.equal(info.rate, 25);
   assert.equal(info.tier, "A");
@@ -44,6 +44,17 @@ test("unlocked exports, contradictory student identities and teacher-wide price 
     detail: [{ ...existing, studentId: "bb", identity: "source-B", sourceKey: "other" }] };
   const sameName = sheetReferences(period, [{ ...target, detail: [existing] }, otherClass], [], [], data([old]));
   assert.equal(sameName.get(target.id)?.rates.size, 0);
+});
+
+test("only the current roster supplies a grade, never the local student snapshot or a trial", () => {
+  const live = new Map([["student a", "Year 11"]]);
+  const hint = (records: typeof record[], grades?: Map<string, string>) =>
+    sheetReferences(period, [{ ...target, detail: records }], [], [master], undefined, grades).get(target.id)?.grades.get("s");
+  assert.equal(hint([record]), undefined);
+  assert.equal(hint([record], live), "Year 11");
+  for (const changed of [{ trial: true }, { excluded: true }, { ambiguous: true }]) {
+    assert.equal(hint([{ ...record, ...changed }], live), undefined);
+  }
 });
 
 test("incomplete prior prices keep exact pair hints but cannot establish a uniform teacher rate", () => {

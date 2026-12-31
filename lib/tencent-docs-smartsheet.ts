@@ -29,7 +29,7 @@ function chunks<T>(values: readonly T[], size = PAGE_SIZE) {
 
 async function callTool(input: Readonly<{
   token: string;
-  name: "smartsheet.list_records" | "smartsheet.add_records" | "smartsheet.update_records" | "sheet.get_sheet_info" | "sheet.get_cell_data" | "sheet.set_cell_value";
+  name: "smartsheet.list_records" | "smartsheet.add_records" | "smartsheet.update_records" | "manage.search_file" | "sheet.get_sheet_info" | "sheet.get_cell_data" | "sheet.set_cell_value";
   arguments: JsonRecord;
 }>) {
   const token = input.token.trim();

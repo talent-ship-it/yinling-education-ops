@@ -1643,12 +1643,6 @@
     "lib/tencent-docs-smartsheet.ts": {
       "crap_critical": {
         "count": 1
-      },
-      "crap_high": {
-        "count": 2
-      },
-      "crap_moderate": {
-        "count": 1
       }
     },
     "lib/tencent-trial-ledger-mirror.ts": {
@@ -5578,21 +5572,6 @@
     },
     "lib/tencent-docs-smartsheet.ts\u0000callTool": {
       "crap_critical": {
-        "count": 1
-      }
-    },
-    "lib/tencent-docs-smartsheet.ts\u0000listPage": {
-      "crap_high": {
-        "count": 1
-      }
-    },
-    "lib/tencent-docs-smartsheet.ts\u0000listTencentTrialLedgerRecordsById": {
-      "crap_moderate": {
-        "count": 1
-      }
-    },
-    "lib/tencent-docs-smartsheet.ts\u0000records": {
-      "crap_high": {
         "count": 1
       }
     },

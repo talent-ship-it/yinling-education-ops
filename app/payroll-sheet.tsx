@@ -8,7 +8,8 @@ import { commitSheetEdits, conversionRates, initialSheetDraft, issueLabels, shee
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollTeacher } from "@/lib/payroll-branch-review";
 import type { SalaryPreview, SalaryRates, SalaryReview } from "@/lib/payroll-export";
-import { referenceRows, sheetReferences, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { gradeQueries, gradeResponse, referenceRows, sheetReferences, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { melbourneHourDate } from "@/lib/monthly-hour-period";
 import type { JiaowubaoCompletedLessonFeed } from "./jiaowubao-completed-month-evidence";
 import type { PayrollDisplayRow, PayrollRow } from "./operations-client";
 import styles from "./payroll-sheet.module.css";
@@ -316,10 +317,11 @@ function rateInfo(aud: string, nzd: string) {
     return { rates: {}, error: "每种汇率须为正数，最多六位小数。" };
   }
 }
-function prepareGroups(props: Pick<Props, "feed" | "rows" | "teachers" | "history" | "students">, basis?: SalaryBasis): Group[] | null {
+function prepareGroups(props: Pick<Props, "feed" | "rows" | "teachers" | "history" | "students">, basis?: SalaryBasis,
+  roster?: ReadonlyMap<string, string>): Group[] | null {
   try {
     const groups = sheetGroups(props.feed, props.rows, props.teachers);
-    const references = sheetReferences(props.feed.month, groups, props.history, props.students, basis);
+    const references = sheetReferences(props.feed.month, groups, props.history, props.students, basis, roster);
     return groups.map((group) => ({ ...group, suggestion: references.get(group.id) }));
   } catch {
     return null;
@@ -388,9 +390,41 @@ function useReferences(month: string, source: string) {
     clear: () => { setData(undefined); setProblem(""); } };
 }
 
+async function loadGrades(month: string, items: Props["feed"]["items"], signal: AbortSignal) {
+  const pupils = gradeQueries(items);
+  if (!pupils.length) return new Map<string, string>();
+  const response = await fetch("/api/payroll/grades", { method: "POST", cache: "no-store", signal,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ month, pupils }) });
+  if (!response.ok) throw new Error("grade_lookup_failed");
+  return gradeResponse(month, pupils, await response.json());
+}
+
+function useRoster(feed: Props["feed"], source: string) {
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{ id: string; grades?: Map<string, string> }>();
+  const { month, items } = feed;
+  const active = feed.state === "complete" && month === melbourneHourDate().slice(0, 7);
+  const id = active ? JSON.stringify([source, attempt]) : "";
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 75000);
+    let current = true;
+    void loadGrades(month, items, controller.signal).then((grades) => {
+      if (current) setResult({ id, grades });
+    }).catch(() => { if (current) setResult({ id }); }).finally(() => clearTimeout(timeout));
+    return () => { current = false; clearTimeout(timeout); controller.abort(); };
+  }, [id, month, items]);
+  const resolved = active && result?.id === id;
+  return { loading: active && !resolved, grades: resolved ? result.grades : undefined,
+    failed: resolved && !result.grades, retry: () => setAttempt((n) => n + 1) };
+}
+
 function useSheet(props: Props) {
   const { feed, rows, teachers, history, students, state: { edits, stamp }, busy } = props;
-  const refs = useReferences(feed.month, JSON.stringify([feed.month, feed.revision, feed.projectionRevision, props.operator]));
+  const source = JSON.stringify([feed.month, feed.revision, feed.projectionRevision, props.operator]);
+  const refs = useReferences(feed.month, source);
+  const roster = useRoster(feed, source);
   const [teacher, setTeacher] = useState("");
   const [filter, setFilter] = useState("");
   const [focus, setFocus] = useState<SheetFocus>();
@@ -399,8 +433,8 @@ function useSheet(props: Props) {
   const [page, setPage] = useState(1);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const groups = useMemo(() => prepareGroups({ feed, rows, teachers, history, students }, refs.basis),
-    [feed, rows, teachers, history, students, refs.basis]);
+  const groups = useMemo(() => prepareGroups({ feed, rows, teachers, history, students }, refs.basis, roster.grades),
+    [feed, rows, teachers, history, students, refs.basis, roster.grades]);
   const list = groups ?? [];
   const { rates, error: rateError } = rateInfo(aud, nzd);
   const stale = edits.size > 0 && stamp !== props.stamp;
@@ -432,9 +466,18 @@ function useSheet(props: Props) {
   };
   const uses = (currency: string) => list.some((g) => (edits.get(g.id) ?? g.draft)?.currency === currency);
   return { groups, edits, teacher, setTeacher, visible, changePage, filter, setFilter, aud, setAud, nzd, setNzd, uses,
-    save, refs, error: error || refs.problem, saving, blocked, reset, stale, rates, rateError, displayed, current, pages, update };
+    save, refs, roster, error: error || refs.problem, saving, blocked, reset, stale, rates, rateError, displayed, current, pages, update };
 }
 
+function GradeStatus({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disabled: boolean }) {
+  const { roster, groups } = ctx;
+  if (roster.loading) return <small role="status">正在核对腾讯年级…</small>;
+  if (roster.failed) return <small role="alert">腾讯年级未核实，未使用旧年级。<button className="text-button" type="button"
+    disabled={disabled} onClick={roster.retry}>重试</button></small>;
+  if (!roster.grades) return null;
+  const grades = groups?.reduce((n, group) => n + (group.suggestion?.grades.size ?? 0), 0) ?? 0;
+  return <small role="status">{grades} 条有腾讯年级参考</small>;
+}
 function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
   const file = useRef<HTMLInputElement>(null);
   const { refs, blocked, edits, groups } = ctx;
@@ -442,6 +485,7 @@ function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
   const matches = groups?.filter((group) => group.suggestion?.currency).length ?? 0;
   const prices = groups?.reduce((n, group) => n + (group.suggestion?.rates.size ?? 0), 0) ?? 0;
   return <>
+    <GradeStatus ctx={ctx} disabled={disabled} />
     <input hidden ref={file} type="file" accept=".xlsx" aria-label="选择上月薪资表" onChange={(e) => {
       const item = e.target.files?.[0];
       e.target.value = "";
@@ -457,7 +501,7 @@ function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
 function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props: Props }) {
   const { groups, edits, teacher, setTeacher, changePage, filter, setFilter, save, saving, blocked, reset, rates, rateError } = ctx;
   if (!groups) return null;
-  const disabled = [blocked, !props.canExport, !!edits.size, !!rateError].some(Boolean);
+  const disabled = [blocked, ctx.roster.loading, !props.canExport, !!edits.size, !!rateError].some(Boolean);
   return (<div className={styles.toolbar}>
       <SelectTeacher groups={groups} selected={teacher} set={(id) => { setTeacher(id); changePage(1); }} />
       <label className={styles.picker}><Filter size={14} aria-hidden /><select aria-label="筛选问题单元格" value={filter}
