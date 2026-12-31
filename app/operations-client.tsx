@@ -108,7 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { branchBlockReason, currentBranchReview, payrollReviewRows, payrollTeachers, type PayrollBranchReview, type PayrollTeacher } from "@/lib/payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollDetailRate, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
-import { payrollSubtotal, salaryBlockReason } from "@/lib/payroll-sheet-editor";
+import { confirmedZeroRate, isTestAccountName, payrollSubtotal, salaryBlockReason, savedRateRange } from "@/lib/payroll-sheet-editor";
 import type { PayrollExportRow, SalaryAnnotation, SalaryRates, SalaryReview } from "@/lib/payroll-export";
 import type { SheetState } from "./payroll-sheet";
 import { completeHourRecords, payrollZeroHourSourceKeys, reviewSalaryAnnotations } from "@/lib/payroll-complete-hours";
@@ -2013,7 +2013,7 @@ function confirmedJiaowubaoPay(row: PayrollRow, sourceHours: number | null) {
   if (row.source !== "jiaowubao-completed-lessons" || !row.rateRange?.length) return true;
   const rate = row.rateRange[0];
   const settled = payrollSettlement(sourceHours ?? -1, rate, row.hourAdjustment, row.detailRates);
-  return row.rateRange.length === 1 && rate > 0 && settled?.amount === row.amount;
+  return row.rateRange.length === 1 && (rate > 0 || confirmedZeroRate(row)) && settled?.amount === row.amount;
 }
 
 function committedSalaryRow(display: PayrollDisplayRow, saved: readonly PayrollRow[]): PayrollDisplayRow {
@@ -2036,7 +2036,7 @@ function requiredPayrollFields(row: PayrollRow) {
 
 function salaryNeedsReview(row: PayrollRow) {
   return row.status !== "已锁定" || row.source !== "jiaowubao-completed-lessons" || !row.currency
-    || !row.rateRange?.[0] || !row.lockedAt || !row.lockedBy || !!salaryBlockReason(row);
+    || !row.lockedAt || !row.lockedBy || !!salaryBlockReason(row);
 }
 
 function formatPayrollHours(value: number | null | undefined) {
@@ -10417,6 +10417,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
               return {
                 teacherKey: source?.summary.identityKey ?? `internal:${row.teacherId}`,
                 teacherId: row.teacherId,
+                source: row.source,
                 sourceTeacherId: source?.summary.sourceTeacherId,
                 sourceTeacherRevision: row.sourceTeacherRevision, sourceProjectionRevision: row.sourceProjectionRevision,
                 teacherName: row.teacherName ?? teacherById(row.teacherId)?.name ?? row.teacherId,
@@ -13248,6 +13249,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     }
   };
 
+  const rateMayBeBlank = (row: PayrollRow) => row.source === "jiaowubao-completed-lessons" || isTestAccountName(teacherById(row.teacherId)?.name);
   const submitPayrollEdit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!payrollDraft) return;
@@ -13331,9 +13333,9 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       : updatedLines.length
       ? Number(updatedLines.reduce((total, line) => total + line.subtotal, 0).toFixed(2))
       : Number((payrollHours * fallbackRate).toFixed(2));
-    const rateRange = sourceEvidenceOnly
-      ? (fallbackRate > 0 ? [fallbackRate] : [])
-      : Array.from(new Set((updatedLines.length ? updatedLines.map((line) => line.rate) : [fallbackRate]).filter((rate) => rate > 0))).sort((a, b) => a - b);
+    const rateRange = savedRateRange(String(data.get("defaultRate") ?? ""),
+      !sourceEvidenceOnly && updatedLines.length ? updatedLines.map((line) => line.rate) : [fallbackRate],
+      !detailRates?.length && isTestAccountName(teacherById(payrollDraft.teacherId)?.name));
     const wasLocked = payrollDraft.status === "已锁定";
     if (payrollDraftVersion.current !== getCurrentPayrollVersion()) {
       notify("薪资资料在编辑期间已更新，请关闭窗口后重新核对");
@@ -15077,7 +15079,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           </>)}
           <label>教师类别<input name="section" defaultValue={payrollDraft.section ?? "教师薪资"} /></label>
           <label>币种<select name="currency" defaultValue={payrollDraftSourceIndex === null ? "" : payrollDraft.currency ?? ""} required={payrollDraft.source !== "jiaowubao-completed-lessons"}><option value="" disabled>请选择结算币种</option><option value="AUD">澳币</option><option value="CNY">人民币</option><option value="NZD">新西兰元</option></select></label>
-          <label>默认课时费<input name="defaultRate" type="number" min="0" step="0.01" defaultValue={payrollDraft.rateRange?.[0] ?? (payrollDraft.source === "jiaowubao-completed-lessons" ? "" : payrollDraft.lines?.[0]?.rate ?? 0)} required={payrollDraft.source !== "jiaowubao-completed-lessons"} /></label>
+          <label>默认课时费<input name="defaultRate" type="number" min="0" step="0.01" defaultValue={payrollDraft.rateRange?.[0] ?? (rateMayBeBlank(payrollDraft) ? "" : payrollDraft.lines?.[0]?.rate ?? 0)} required={!rateMayBeBlank(payrollDraft)} /></label>
           {payrollDraft.source === "jiaowubao-completed-lessons" && <>
             <div className="form-notice span-2">教务宝原始课时 {formatPayrollHours(payrollDraft.teacherTotalHours ?? 0)}。增减值只影响本月计薪。小组课按老师课时计一次。</div>
             {!!payrollDraft.unmatchedAnnotations?.length && <div className="form-notice span-2" role="alert">

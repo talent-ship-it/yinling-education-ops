@@ -1160,15 +1160,22 @@ test("payroll summary writes validate month, status, currency, amounts, teachers
   }, payrollLedger]), rejected);
 });
 
+const manual = { ...payrollSummary, rateRange: [0], amount: 0 };
+const manualLine = { studentName: "One", hours: 1, rate: 0, subtotal: 0 };
+const advance = (item: object, status: string, rows = fixtureRows()) => transition("payroll", [item],
+  [{ ...item, status, ...(status === "已锁定" && { lockedBy: "admin", lockedAt: "2026-10-02T01:00:00Z" }) }], rows);
+
 test("server protects payroll lock even when an incomplete draft is marked ready", () => {
   const lines = ["k1", "k2"].map((sourceKey) => ({ sourceKey, studentName: sourceKey, hours: 1, rate: 0, subtotal: 0, evidenceOnly: true }));
   const row = { ...payrollSummary, section: "B2", source: "jiaowubao-completed-lessons", lines, lineCount: 2,
     teacherTotalHours: 1, lessons: 1, trialLessons: 0, sourceHours: 1, teacherTotalAmount: 30, amount: 30,
     currency: "AUD", bankBsb: "001234", bankAccount: "001122", rateRange: [30], status: "可审核",
     annotations: [{ sourceKey: "k1", binding: { trial: false, sourceKeys: ["k1", "k2"] }, grade: "Y8", note: "" }] };
-  const approve = (changes: object) => {
+  const roster = (name: string) => fixtureRows().map((entry) => entry.entity === "teachers"
+    ? { ...entry, payload: teachers.map((item) => item.id === "T-1" ? { ...item, name } : item) } : entry);
+  const approve = (changes: object, rows = fixtureRows()) => {
     const item = { ...row, ...changes };
-    transition("payroll", [item], [{ ...item, status: "已锁定", lockedBy: "admin", lockedAt: "2026-10-02T01:00:00Z" }]);
+    transition("payroll", [item], [{ ...item, status: "已锁定", lockedBy: "admin", lockedAt: "2026-10-02T01:00:00Z" }], rows);
   };
   approve({});
   const singleGrade = [{ sourceKey: "k1", grade: "Y8", note: "" }];
@@ -1179,9 +1186,72 @@ test("server protects payroll lock even when an incomplete draft is marked ready
     { annotations: [] }, { annotations: [{ sourceKey: "k1", grade: "Y8", note: "" }] }, { section: "教务宝已消课" }]) {
     assert.throws(() => approve(missing), rejected);
   }
+  const unpaid = { teacherName: "测试账号One", rateRange: [0], amount: 0, teacherTotalAmount: 0,
+    bankBsb: "", bankAccount: "", section: "教务宝已消课", annotations: [] };
+  const testRoster = roster("测试账号One");
+  approve(unpaid, testRoster);
+  approve({ ...unpaid, hourAdjustment: { hours: 0.25, reason: "补课" }, }, testRoster);
+  assert.throws(() => approve(unpaid), rejected, "a renamed payroll row cannot turn an ordinary teacher into a test account");
+  assert.throws(() => transition("payroll", [row], [{ ...row, ...unpaid, status: "需核对" }]), rejected);
+  const emptyLine = { ...manualLine, hours: 0 };
+  const blank = [{ rateRange: [] }, { rateRange: [], lines: [emptyLine], lineCount: 1 }, { rateRange: [30], lines: [manualLine], lineCount: 1 }];
+  for (const status of ["可审核", "已锁定"]) {
+    for (const changes of [...blank, {}, { lines: [emptyLine], lineCount: 1 }, { lessons: 0, teacherTotalHours: 1 }]) {
+      assert.throws(() => advance({ ...manual, ...changes }, status), rejected);
+    }
+    for (const changes of blank) assert.throws(() => advance({ ...manual, ...changes }, status, testRoster), rejected);
+    advance(manual, status, testRoster);
+    advance(payrollSummary, status);
+    advance({ ...manual, lessons: 0, rateRange: [] }, status);
+    const paidLine = { ...manualLine, rate: 30, subtotal: 30 };
+    const half = { ...manual, rateRange: [], amount: 30, lines: [paidLine], lineCount: 1 };
+    advance(half, status);
+    assert.throws(() => advance({ ...half, lessons: 2, teacherTotalHours: 2 }, status), rejected, "one priced hour of two");
+    assert.throws(() => advance({ ...manual, lessons: 0 }, status), rejected);
+    assert.throws(() => advance({ ...manual, lessons: 2, amount: 30, lines: [paidLine, manualLine], lineCount: 2 }, status, testRoster), rejected);
+    advance({ ...manual, teacherName: "Teacher Alias" }, status, testRoster);
+  }
+  const saveDraft = (item: object) => transition("payroll", [{ ...manual, rateRange: [] }], [{ ...item, status: "需核对" }], testRoster);
+  saveDraft(manual);
+  for (const [hours, rate] of [[1, 30], [0.25, 0.01]]) {
+    const subtotal = Number((hours! * rate!).toFixed(2));
+    const mixed = { ...manual, lessons: hours, teacherTotalHours: hours, amount: subtotal, lines: [{ ...manualLine, hours, rate, subtotal }], lineCount: 1 };
+    assert.throws(() => saveDraft(mixed), rejected, "a draft cannot mix a zero default with a paid detail");
+  }
+  assert.throws(() => transition("payroll", [row], [{ ...row, ...unpaid, status: "需核对",
+    amount: 0, detailRates: [{ sourceKey: "k1", hours: 1, rate: 40 }] }], testRoster), rejected);
+  for (const change of [{ rateRange: [] }, { currency: undefined }, { amount: 30, teacherTotalAmount: 30 },
+    { detailRates: [{ sourceKey: "k1", hours: 0.5, rate: 35 }] }]) {
+    assert.throws(() => approve({ ...unpaid, ...change }, testRoster), rejected);
+  }
   const partial = { ...row, currency: undefined, status: "需核对", rateRange: [], teacherTotalAmount: 0, amount: 0 };
   transition("payroll", [row], [partial]);
   assert.throws(() => transition("payroll", [row], [{ ...partial, amount: 30, teacherTotalAmount: 30 }]), rejected);
+});
+
+test("payroll approval needs a rate for every lesson and reversal", () => {
+  const priced = (total: number, ...parts: [hours: number, rate: number][]) => {
+    const lines = parts.map(([hours, rate]) => ({ ...manualLine, hours, rate, subtotal: Number((hours * rate).toFixed(2)) }));
+    const amount = Number(lines.reduce((sum, line) => sum + line.subtotal, 0).toFixed(2));
+    return { ...manual, rateRange: [], lessons: total, teacherTotalHours: total, amount, lines, lineCount: lines.length };
+  };
+  const ledger = (total: number, ...parts: [number, number][]) => ({ ...priced(total, ...parts), source: "lesson-occurrence-ledger" });
+  for (const status of ["可审核", "已锁定"]) {
+    for (const count of [49, 50, 51]) {
+      advance(priced(Number((count * 0.333333).toFixed(6)), ...Array.from({ length: count }, (): [number, number] => [0.333333, 30])), status);
+    }
+    advance(priced(2, [5, 90], [-3, 10]), status);
+    advance(priced(-2, [-2, 30]), status);
+    advance(ledger(1, [1, 30], [1, 30], [-1, 30]), status);
+    advance(ledger(-1, [1, 30], [-2, 30]), status);
+    advance(priced(1, [1, 30], [1, 30]), status);
+    for (const partial of [ledger(1, [1, 30], [1, 30]), ledger(-1, [-2, 30]), ledger(0, [1, 30]), priced(-1, [-2, 30])]) {
+      assert.throws(() => advance(partial, status), rejected, "a missing lesson or reversal must be priced");
+    }
+    for (const short of [priced(2, [1, 90], [-3, 10]), priced(-2, [-1, 30]), priced(1.0001, [1, 30])]) {
+      assert.throws(() => advance(short, status), rejected, "priced hours must cover the total in the same direction");
+    }
+  }
 });
 
 test("completed Jiaowubao student evidence never multiplies a teacher payroll total", () => {

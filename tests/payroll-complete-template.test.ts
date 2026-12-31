@@ -610,6 +610,42 @@ test("template keeps one worksheet, group formulas, current notes, leading zeros
   assert.throws(() => buildPayrollXlsx({ ...input, template: { NZD: -1 } }), /汇率/);
 });
 
+test("a locked test account lists its hours at zero pay, while any other zero rate is refused", async () => {
+  const source = salaryInput();
+  const named = (teacherName: string) => {
+    const rename = <T extends { teachers: readonly object[] }>(item: T) => ({ ...item, teachers: item.teachers.map((link) => ({ ...link, teacherName })) });
+    return { ...source.evidence!, lessons: source.evidence!.lessons.map(rename), schedules: source.evidence!.schedules.map(rename) } as PayrollExportEvidence;
+  };
+  const account = { ...source.rows[0], teacherName: "测试账号One（校长）", currency: "AUD" as const, section: "教务宝已消课",
+    bankName: "", bankBsb: "", bankAccount: "", annotations: [], hourAdjustment: undefined, payrollHours: 1, hourlyRate: 0, amount: 0 };
+  const input = { ...source, evidence: named(account.teacherName), rows: [account], template: { AUD: 4.7 } };
+  for (const template of [input.template, undefined]) {
+    const [main] = await sheets({ ...input, template });
+    const row = main.rows.find((r) => r[1] === account.teacherName)!;
+    assert.deepEqual(row.slice(3, 8), [1, 0, 0, 1, 0]);
+    assert.doesNotMatch(JSON.stringify(row), /缺少数据/u);
+    assert.equal(main.rows.find((r) => r.some((value) => String(value).includes("小计（AUD）")))?.[7], 0);
+  }
+  const [main] = await sheets(input);
+  assert.equal(main.rows.find((r) => r[0] === "本月总计（人民币元）")?.[7], 0);
+  const xml = new TextDecoder().decode(buildPayrollXlsx(input));
+  assert.match(xml, /E\d+(?:>|&gt;)=0\)/u);
+  const draft = { ...input, template: {}, rows: [{ ...account, paymentMode: "review_only" as const }],
+    review: new Map([[account.teacherKey, [{ sourceKey: "lesson-1", draft: "included" as const, issues: ["branch"],
+      preview: { currency: "AUD" as const, rate: 0 } }]]]) };
+  const [pending] = await sheets(draft);
+  const waiting = pending.rows.find((r) => r[4] === 0)!;
+  assert.deepEqual(waiting.slice(3, 8), [1, 0, "待锁定", 1, "待锁定"]);
+  assert.doesNotMatch(JSON.stringify(waiting), /缺少数据/u);
+  const adjusted = { ...account, hourAdjustment: { hours: 0.25, reason: "补课" }, payrollHours: 1.25 };
+  const [extra] = await sheets({ ...input, rows: [adjusted] });
+  assert.equal(extra.rows.find((r) => r[1] === account.teacherName)?.[7], 0);
+  // The payroll row still says 测试账号, but the lesson evidence names an ordinary teacher.
+  const ordinary = named("Teacher One");
+  assert.throws(() => buildPayrollXlsx({ ...input, evidence: ordinary }), /锁定/u);
+  assert.throws(() => buildPayrollXlsx({ ...draft, evidence: ordinary }), /预填/u);
+});
+
 test("template never copies draft money or private notes and keeps incomplete totals visibly missing", async () => {
   const source = salaryInput();
   const input = { ...source, template: { NZD: 3 }, rows: [{ ...source.rows[0], paymentMode: "review_only" as const,

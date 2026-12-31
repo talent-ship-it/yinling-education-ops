@@ -5,7 +5,7 @@ import type { SalaryPreview } from "./payroll-export";
 type Region = NonNullable<SalaryPreview["currency"]>;
 type Learner = { name: string; sourceKey?: string; studentId?: string | null; identity?: string;
   trial: boolean; excluded: boolean; ambiguous: boolean };
-type Target = { id: string; name: string; teacherId?: string; detail: Learner[] };
+type Target = { id: string; name: string; testAccount?: boolean; teacherId?: string; detail: Learner[] };
 type History = { teacherName?: string; source?: string; bankBsb?: string; bankName?: string; bankAccount?: string;
   teacherId: string; month?: string; currency?: Region; status: string; lockedBy?: string;
   detailRates?: readonly unknown[]; lockedAt?: string; section?: string; rateRange?: number[]; lines?: { studentId?: string | null; isTrial?: boolean }[] };
@@ -105,7 +105,7 @@ function teacherStart(row: XlsxRow, region: Region | undefined, history: SalaryB
 }
 function rateValue(row: XlsxRow) {
   const rate = value(row, 5), hours = value(row, 4);
-  if (typeof rate !== "number" || !validSheetRate(String(rate)) || typeof hours !== "number" || hours <= 0) return null;
+  if (typeof rate !== "number" || (rate !== 0 && !validSheetRate(String(rate))) || typeof hours !== "number" || hours <= 0) return null;
   if (value(row, 6) === "待锁定" || /待核|上月参考/u.test(String(value(row, 13)))) return null;
   return rate;
 }
@@ -183,7 +183,8 @@ function previousTier(locked?: History, file?: Prior) {
 }
 function comparableRate(locked: History, amount?: number) {
   const rates = locked.detailRates?.length ? undefined : locked.rateRange;
-  if (rates?.length !== 1 || !validSheetRate(String(rates[0])) || (amount && amount !== rates[0])) return;
+  if (rates?.length !== 1 || !(rates[0] === 0 || validSheetRate(String(rates[0])))
+    || (amount !== undefined && amount !== rates[0])) return;
   return rates;
 }
 
@@ -240,10 +241,15 @@ function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, roster: 
     const grade = clean(roster?.get(learnerKey(item.name)), 48);
     if (grade) grades.set(item.sourceKey, grade);
     const rate = rateFor(item, terms);
-    if (rate && currency) rates.set(item.sourceKey, rate);
+    if (currency && (rate || (rate === 0 && group.testAccount))) rates.set(item.sourceKey, rate);
   }
   const rate = uniformRate(rates, active.length, terms.file);
   return { currency, tier, grades, rates, rate, bank: priorPayment(terms.locked, group.name) };
+}
+
+/** A zero rate only applies to the whole month, so it cannot sit beside detail rates. */
+export function withoutZeroRates(basis: Suggestions): Suggestions {
+  return { ...basis, rate: basis.rate || undefined, rates: new Map([...basis.rates].filter(([, rate]) => rate > 0)) };
 }
 
 /** Never mark a suggestion as reviewed, transfer a grade across months, or extrapolate a rate to new learners. */

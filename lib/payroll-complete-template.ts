@@ -3,7 +3,7 @@ import { payrollStudentDetails } from "./payroll-complete-hours";
 import { payrollBranchDrafts } from "./payroll-branch-review";
 import { teacherSalarySheet } from "./payroll-teacher-sheet";
 import { format as f } from "./payroll-sheet-format";
-import { issueLabels, validSheetRate } from "./payroll-sheet-editor";
+import { confirmedZeroRate, issueLabels, rosterTestAccount, validSheetRate } from "./payroll-sheet-editor";
 import { detailPrice, detailRatesMatch, payrollSettlement, validDetailRates } from "@/lib/payroll-settlement";
 import type { PayrollExportRow, PayrollWorkbookExport, SalaryPreview } from "@/lib/payroll-export";
 import { branchCoverage, completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
@@ -81,9 +81,10 @@ function salaryRoleIsComplete(record: CompleteHourRecord) {
     && record.studentKey !== "unallocated" && record.lessons.length > 0;
 }
 
-function salaryLockMatches(row: PayrollExportRow) {
-  return row.status === "已锁定" && row.lockedBy?.trim() && row.lockedAt && row.teacherId
-    && (row.hourlyRate ?? 0) > 0 && row.teacherKey === `internal:${row.teacherId}`;
+function salaryLockMatches(row: PayrollExportRow, testAccount: boolean) {
+  const { hourlyRate: rate } = row;
+  return row.status === "已锁定" && row.lockedBy?.trim() && row.lockedAt && row.teacherId && rate !== undefined
+    && (rate > 0 || (testAccount && confirmedZeroRate({ ...row, rateRange: [rate] }))) && row.teacherKey === `internal:${row.teacherId}`;
 }
 
 function agreesWithPayroll(settled: ReturnType<typeof payrollSettlement>, row: PayrollExportRow) {
@@ -96,12 +97,12 @@ function checkDetailPricing(row: PayrollExportRow, records: CompleteHourRecord[]
   }
 }
 
-function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourRecord[]) {
+function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourRecord[], testAccount: boolean) {
   if (!row || row.paymentMode === "review_only") return null;
   const source = total(records);
   const rate = row.hourlyRate;
-  if (!salaryLockMatches(row)) throw new Error("工资导出需要核实老师身份及锁定记录。");
-  if (!rate || source === null || source !== row.sourceHours || !records.every(salaryRoleIsComplete)) {
+  if (!salaryLockMatches(row, testAccount)) throw new Error("工资导出需要核实老师身份及锁定记录。");
+  if (rate === undefined || source === null || source !== row.sourceHours || !records.every(salaryRoleIsComplete)) {
     throw new Error("工资导出需要已锁定的老师和完整课时。");
   }
   checkDetailPricing(row, records);
@@ -109,7 +110,7 @@ function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourR
   if (!agreesWithPayroll(settlement, row)) {
     throw new Error("计薪课时或薪资不一致，请重新核对。");
   }
-  return { ...row, hourlyRate: rate };
+  return { ...row, hourlyRate: rate, unpaid: rate === 0 };
 }
 
 const missing = "缺少数据";
@@ -119,12 +120,12 @@ type SalaryPay = NonNullable<SalaryTeacher["pay"]>;
 function checkPreviewText({ tier = "", grade = "" }: SalaryPreview) {
   if (tier.length > 80 || grade.length > 48) throw new Error("预填资料过长，请重新核对。");
 }
-function previewFields(value?: SalaryPreview): SalaryPreview | undefined {
+function previewFields(value: SalaryPreview | undefined, testAccount: boolean): SalaryPreview | undefined {
   if (!value) return;
   checkPreviewText(value);
   const { currency, rate, tier, grade, reference } = value;
-  if ((currency && !salaryRegions.some(([code]) => code === currency))
-    || (rate !== undefined && (!currency || !validSheetRate(String(rate))))) throw new Error("预填资料无效，请重新核对。");
+  const priced = rate === undefined || (currency && (validSheetRate(String(rate)) || (testAccount && rate === 0)));
+  if (!priced || (currency && !salaryRegions.some(([code]) => code === currency))) throw new Error("预填资料无效，请重新核对。");
   return { currency, rate, tier, grade, reference, gradeReference: value.gradeReference };
 }
 
@@ -137,7 +138,8 @@ function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord
   const teachers = groups.map((records) => {
     const row = byTeacher.get(records[0].teacherKey);
     byTeacher.delete(records[0].teacherKey);
-    const pay = checkedSalary(row, records);
+    const testAccount = rosterTestAccount(row?.teacherId, input.evidence!.lessons, input.evidence!.schedules);
+    const pay = checkedSalary(row, records, testAccount);
     const draft = row?.teacherId ? drafts.get(row.teacherId) : undefined;
     const details = payrollStudentDetails(records, draft?.candidates ? draft.keys : undefined);
     const flags = input.review?.get(records[0].teacherKey);
@@ -146,7 +148,7 @@ function salaryTeachers(input: PayrollWorkbookExport, groups: CompleteHourRecord
       const flag = flags?.[index];
       const included = eligible && !excluded && sourceKey && flag?.sourceKey === sourceKey && flag.draft === "included";
       return { name, hours, sourceKey, excluded, note: issues(group, Boolean(pay?.branchReview)),
-        preview: included ? previewFields(flag.preview) : undefined };
+        preview: included ? previewFields(flag.preview, testAccount) : undefined };
     });
     return { key: records[0].teacherKey, name: pay?.teacherName ?? records[0].teacherName, students, pay };
   }).filter((teacher) => teacher.students.length > 0 && teacher.pay?.payrollHours !== 0);
@@ -168,6 +170,10 @@ function salaryLines(students: SalaryTeacher["students"], pay: SalaryPay) {
     : students;
 }
 
+function lineAmount(n: number, unpaid: boolean, value: number) {
+  return calculated(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>${unpaid ? "=" : ""}0),D${n}*E${n},"${missing}")`, value);
+}
+
 function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPay, index: number) {
   const { students, name } = teacher;
   const details = salaryLines(students, pay);
@@ -175,7 +181,7 @@ function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPa
   const end = start + details.length - 1;
   const color = 8 + ((index - 1) % 3) * 2;
   const [k, l] = salaryBankColumns(pay);
-  const bank = (value?: string) => value?.trim() ? cell(value.trim(), 14) : cell(missing, 7);
+  const bank = (value?: string) => value?.trim() || pay.unpaid ? cell(value?.trim() || null, 14) : cell(missing, 7);
   for (const detail of details) {
     const n = rows.length + 1;
     const head = n === start;
@@ -183,7 +189,7 @@ function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPa
     const price = detailPrice(pay, "sourceKey" in detail ? detail.sourceKey : undefined);
     const sub = Number((detail.hours * price).toFixed(6));
     const line = [cell(detail.name, color + 1), cell(detail.hours, 21), cell(price, 20),
-      calculated(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>0),D${n}*E${n},"${missing}")`, sub)];
+      lineAmount(n, pay.unpaid, sub)];
     const note = cell([head && pay.branchReview ? `已核实分校 · ${pay.branchReview.branch}` : "", detail.note].filter(Boolean).join(" · ") || null, 14);
     if (!head) {
       rows.push([cell(null), cell(null), ...line, cell(null), cell(null), note]);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { referenceRows, sheetReferences } from "../lib/payroll-reference";
+import { referenceRows, sheetReferences, withoutZeroRates } from "../lib/payroll-reference";
 import type { XlsxRow } from "../lib/xlsx-reader";
 
 function line(index: number, ...items: (number | string | null)[]): XlsxRow {
@@ -76,6 +76,24 @@ test("incomplete prior prices keep exact pair hints but cannot establish a unifo
     assert.equal(hint.rates.get("s"), 25);
     assert.equal(hint.rate, undefined);
   }
+});
+
+test("a test account keeps last month's zero rate as a hint, an ordinary teacher does not", () => {
+  const last = { month: "2026-12", teacherId: "tt", status: "已锁定", currency: "AUD" as const, rateRange: [0],
+    lockedBy: "admin", lockedAt: "2027-01-01", lines: [{ studentId: "aa", isTrial: false }] };
+  for (const [name, testAccount, expected] of [["测试账号One", true, 0], ["H Tea", true, 0], ["H Tea", false, undefined],
+    ["测试账号One", false, undefined]] as const) {
+    const group = { ...target, name, testAccount };
+    assert.equal(sheetReferences(period, [group], [{ ...last, teacherName: name }], []).get(target.id)?.rate, expected);
+    const prior = line(4, 1, name, "Student A", 2, 0);
+    assert.equal(sheetReferences(period, [group], [], [], data([prior])).get(target.id)?.rate, expected);
+  }
+});
+
+test("detail rates drop only the zero hints from last month", () => {
+  const terms = { currency: "CNY" as const, tier: "A", grades: new Map([["s", "Y7"]]), bank: undefined };
+  assert.deepEqual(withoutZeroRates({ ...terms, rate: 0, rates: new Map([["s", 0], ["b", 0]]) }), { ...terms, rate: undefined, rates: new Map() });
+  assert.deepEqual(withoutZeroRates({ ...terms, rate: 30, rates: new Map([["s", 30], ["b", 0]]) }), { ...terms, rate: 30, rates: new Map([["s", 30]]) });
 });
 
 test("reject price reuse across students, trials, duplicate teachers, formula cells and conflicts", () => {

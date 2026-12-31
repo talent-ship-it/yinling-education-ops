@@ -1,5 +1,6 @@
 import { currentBranchReview, payrollBranchDrafts, type PayrollBranchReview } from "./payroll-branch-review";
-import type { PayrollDetailRate, PayrollHourAdjustment } from "@/lib/payroll-settlement";
+import { confirmedZeroRate, rosterTestAccount } from "./payroll-sheet-editor";
+import { linesCoverHours, linesMatchPayable, validDetailRates, type PayrollDetailRate, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
 import { monthlyHourCollectionPeriod, monthlyHourCoverage } from "@/lib/monthly-hour-period";
 import { teacherSheetArtwork, teacherSheetStyles } from "./payroll-sheet-format";
 import { completeHoursSheets, completeHoursStylesXml } from "@/lib/payroll-complete-template";
@@ -57,6 +58,7 @@ export type PayrollExportRow = Readonly<{
   hourlyRate?: number;
   hourAdjustment?: PayrollHourAdjustment;
   branchReview?: PayrollBranchReview;
+  source?: string;
   sourceProjectionRevision?: string;
   sourceTeacherRevision?: string;
   bankBsb?: string;
@@ -399,6 +401,29 @@ function aggregateStudents(lines: readonly PayrollExportLine[]) {
   return [...result.values()];
 }
 
+/** The payroll display name is editable, so a free rate depends on the roster name in the evidence. */
+function confirmedUnpaid(row: PayrollExportRow, evidence?: PayrollExportEvidence) {
+  return evidence !== undefined && row.amount === 0 && row.teacherKey === `internal:${row.teacherId}` && row.lines.every((line) => line.rate === 0)
+    && confirmedZeroRate({ rateRange: [row.hourlyRate ?? NaN], detailRates: row.detailRates })
+    && rosterTestAccount(row.teacherId, evidence.lessons, evidence.schedules);
+}
+
+function hasHoursWithoutDefaultRate(row: PayrollExportRow) {
+  if (row.detailRates?.length) {
+    return !validDetailRates(row.detailRates, row.lines) || !linesCoverHours(row.detailRates, Math.max(row.sourceHours ?? 0, row.payrollHours));
+  }
+  return (row.sourceHours ?? 0) !== 0 || row.payrollHours !== 0;
+}
+
+/** Check rates, not the rounded amount: a small positive payment can round to zero. */
+function hasUnpricedHours(row: PayrollExportRow, evidence?: PayrollExportEvidence) {
+  if (row.hourlyRate === 0) return !confirmedUnpaid(row, evidence);
+  if (row.detailRates?.some((entry) => !(entry.rate > 0))) return true;
+  const lines = row.lines.filter((line) => !line.evidenceOnly && line.hours !== 0);
+  if (lines.length) return lines.some((line) => !(line.rate > 0)) || !linesMatchPayable(lines, row.payrollHours, row.source);
+  return !((row.hourlyRate ?? 0) > 0) && hasHoursWithoutDefaultRate(row);
+}
+
 function assertWorkbook(input: PayrollWorkbookExport) {
   if (input.exportMode !== undefined && input.exportMode !== "hours_only" && input.exportMode !== "hours_complete" && input.exportMode !== "salary_month") fail("导出模式无效。");
   if (input.exportMode !== undefined && !input.evidence) fail("课时核对表缺少完整双源快照。");
@@ -540,6 +565,9 @@ function assertWorkbook(input: PayrollWorkbookExport) {
         || [...rowSourceKeys].some((sourceKey) => !expectedSourceKeys.has(sourceKey))) {
         fail("该老师的学生明细与当前教务宝课次映射不完整或不一致。");
       }
+    }
+    if (input.exportMode === undefined && row.paymentMode === "payable" && hasUnpricedHours(row, input.evidence)) {
+      fail("付款资料包含未定价课时，请先确认时薪。");
     }
   }
   if (input.evidence) {

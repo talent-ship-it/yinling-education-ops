@@ -15,10 +15,38 @@ type BaseRow = {
 };
 
 const clean = (s?: string) => !s || /^(?:待核对|待确认|缺少数据|未知|unknown|n\/?a)$/iu.test(s.trim()) ? "" : s.trim();
-export function initialSheetDraft(row: BaseRow) {
+
+/** Pass the roster name. The payroll display name is editable and never decides a zero rate. */
+export function isTestAccountName(name: unknown) {
+  return typeof name === "string" && name.trim().startsWith("测试账号");
+}
+
+type RosterLink = { teacherId?: string | null; teacherName?: string | null };
+type RosterEvidence = readonly { teachers: readonly RosterLink[] }[];
+
+/** Every roster name recorded for this teacher ID must agree, whatever the record order. */
+export function rosterTestAccount(teacherId: string | null | undefined, lessons: RosterEvidence, schedules: RosterEvidence) {
+  if (!teacherId) return false;
+  const links = [...lessons, ...schedules].flatMap((item) => item.teachers).filter((link) => link.teacherId === teacherId);
+  return links.length > 0 && links.every((link) => isTestAccountName(link.teacherName));
+}
+
+/** A confirmed zero has no payee, tier or grade to settle. The roster decides separately who may use it. */
+export function confirmedZeroRate({ rateRange, detailRates }: { rateRange?: readonly number[]; detailRates?: readonly unknown[] }) {
+  return rateRange?.[0] === 0 && !detailRates?.length;
+}
+
+/** Default rates to save. Zero is kept only when typed for an eligible account with no paid detail. */
+export function savedRateRange(entered: string, rates: readonly number[], mayBeUnpaid: boolean) {
+  const paid = [...new Set(rates.filter((rate) => rate > 0))].sort((a, b) => a - b);
+  return !paid.length && mayBeUnpaid && entered.trim() !== "" && Number(entered) === 0 ? [0] : paid;
+}
+
+export function initialSheetDraft(row: BaseRow, testAccount = false) {
   const branch = currentBranchReview(row.branchReview, row) ? row.branchReview.branch : "";
+  const rate = row.rateRange?.[0];
   return {
-    teacherName: clean(row.teacherName), rate: row.rateRange?.[0] ? String(row.rateRange[0]) : "",
+    testAccount, teacherName: clean(row.teacherName), rate: rate || (testAccount && confirmedZeroRate(row)) ? String(rate) : "",
     currency: row.currency ?? "" as Currency | "", bankName: clean(row.bankName), bankBsb: clean(row.bankBsb),
     bankAccount: clean(row.bankAccount), paymentNote: row.paymentNote ?? "", branch, verified: Boolean(branch),
     tier: ["教务宝已消课", "教师薪资"].includes(row.section ?? "") ? "" : clean(row.section),
@@ -68,11 +96,11 @@ export const issueLabels = {
   tier: "薪资分层", bank: "收款资料", fx: "汇率", name: "教师姓名",
 };
 
-type SalaryAmount = Pick<BaseRow, "currency" | "source" | "rateRange"> & { amount: number; paymentReviewOnly?: boolean };
+type SalaryAmount = Pick<BaseRow, "currency" | "source" | "rateRange" | "detailRates"> & { amount: number; paymentReviewOnly?: boolean };
 
 export function payrollSubtotal(rows: SalaryAmount[], currency: Currency) {
   const priced = rows.filter((row) => row.currency === currency && !row.paymentReviewOnly
-    && (row.source !== "jiaowubao-completed-lessons" || !!row.rateRange?.[0]));
+    && (row.source !== "jiaowubao-completed-lessons" || !!row.rateRange?.[0] || confirmedZeroRate(row)));
   return priced.length ? priced.reduce((sum, row) => sum + row.amount, 0) : undefined;
 }
 
@@ -80,11 +108,16 @@ export function validSheetRate(rate: string) {
   return /^\d{1,9}(?:\.\d{1,2})?$/u.test(rate.trim()) && Number(rate) > 0;
 }
 
+export function draftRate({ testAccount, rate, detailRates }: Pick<SheetDraft, "testAccount" | "rate" | "detailRates">) {
+  if (validSheetRate(rate)) return Number(rate);
+  return /^0(?:\.0{1,2})?$/u.test(rate.trim()) && testAccount && !detailRates.length ? 0 : undefined;
+}
+
 function settlementIssues(draft: SheetDraft, fx: SalaryRates) {
   const issues: string[] = [];
   const { currency } = draft;
   if (!currency) return issues;
-  if (!completeBank({ ...draft, currency })) issues.push("bank");
+  if (draftRate(draft) !== 0 && !completeBank({ ...draft, currency })) issues.push("bank");
   if (currency !== "CNY" && !fx[currency]) issues.push("fx");
   return issues;
 }
@@ -93,7 +126,9 @@ function draftIssues(draft: SheetDraft, grade: string) {
   const issues: string[] = [];
   if (!clean(draft.teacherName)) issues.push("name");
   if (!draft.currency) issues.push("currency");
-  if (!validSheetRate(draft.rate)) issues.push("rate");
+  const rate = draftRate(draft);
+  if (rate === 0) return issues;
+  if (!rate) issues.push("rate");
   if (!salaryValueSupplied(grade)) issues.push("grade");
   if (!salaryValueSupplied(draft.tier)) issues.push("tier");
   return issues;
@@ -154,6 +189,7 @@ export function salaryBlockReason(row: Partial<BaseRow>) {
   if (row.source === "jiaowubao-completed-lessons" && (row.sourceHours ?? 0) <= 0) return "教师实际课时须大于零。";
   if (!salaryValueSupplied(row.teacherName)) return "请先填写教师姓名。";
   if (!row.currency) return "请选择结算地区。";
+  if (confirmedZeroRate(row)) return null;
   if (!validSheetRate(String(row.rateRange?.[0]))) return "请先确认时薪。";
   if (!completeBank(row)) return "请先补齐收款资料。";
   if (!salaryValueSupplied(row.section) || ["教务宝已消课", "教师薪资"].includes(row.section!)) return "请先确认薪资分层。";
@@ -172,7 +208,7 @@ function enteredRates(original: BaseRow, draft: SheetDraft) {
 
 function requireDraftFields(draft: SheetDraft) {
   if (!clean(draft.teacherName)) throw new Error("请填写教师姓名。");
-  if (draft.rate && !validSheetRate(draft.rate)) throw new Error("请填写正数时薪，最多两位小数。");
+  if (draft.rate && draftRate(draft) === undefined) throw new Error("请填写正数时薪，最多两位小数。");
 }
 
 function checkedTerms<T extends BaseRow>(edit: SheetEdit<T>) {
@@ -191,7 +227,7 @@ function updatedSalary<T extends BaseRow>(edit: SheetEdit<T>, version: SheetVers
   const { currency, rate, settlement, detailRates } = checkedTerms(edit);
   const branchReview = reviewBranch(edit, version);
   const updated: T & { branchReview?: PayrollBranchReview; amount: number; bankBsb?: string } = {
-    ...original, teacherName: draft.teacherName.trim(), currency, detailRates, rateRange: rate ? [rate] : [], annotations: draft.annotations,
+    ...original, teacherName: draft.teacherName.trim(), currency, detailRates, rateRange: draft.rate ? [rate] : [], annotations: draft.annotations,
     section: clean(draft.tier) || "教务宝已消课", bankAccount: clean(draft.bankAccount), bankName: clean(draft.bankName),
     bankBsb: !currency || currency === "AUD" ? clean(draft.bankBsb) : undefined, paymentNote: draft.paymentNote.trim(),
     amount: settlement.amount, teacherTotalAmount: settlement.amount, lineAmount: undefined, branchReview,

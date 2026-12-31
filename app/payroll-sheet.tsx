@@ -4,12 +4,12 @@ import { payrollRowIsCurrent } from "@/lib/jiaowubao-completed-lesson-payroll-ev
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Download, Filter, Save, Search } from "lucide-react";
 import { branchCoverage, completeHourGroups, completeHourRecords, payrollStudentDetails, payrollZeroHourSourceKeys } from "@/lib/payroll-complete-hours";
-import { commitSheetEdits, conversionRates, regionChange, initialSheetDraft, issueLabels, sheetIssues, sheetSelection, validSheetRate,
+import { commitSheetEdits, conversionRates, draftRate, regionChange, initialSheetDraft, issueLabels, rosterTestAccount, sheetIssues, sheetSelection, validSheetRate,
   type SheetDraft, type SheetFocus, type SheetVersion } from "@/lib/payroll-sheet-editor";
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollTeacher } from "@/lib/payroll-branch-review";
 import type { SalaryPreview, SalaryRates, SalaryReview } from "@/lib/payroll-export";
-import { gradeQueries, gradeResponse, gradeReviewFor, gradeReviewLabels, referenceRows, sheetReferences, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { gradeQueries, gradeResponse, gradeReviewFor, gradeReviewLabels, referenceRows, sheetReferences, withoutZeroRates, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
 import { melbourneHourDate } from "@/lib/monthly-hour-period";
 import type { JiaowubaoCompletedLessonFeed } from "./jiaowubao-completed-month-evidence";
 import type { PayrollDisplayRow, PayrollRow } from "./operations-client";
@@ -52,6 +52,10 @@ function activeTeacher(draft: SheetDraft | null, row?: PayrollDisplayRow) {
   return draft && row?.status !== "已锁定" ? row?.teacherId : undefined;
 }
 
+function openDraft(row: PayrollDisplayRow | undefined, source: ReturnType<typeof sourceBlocked>, testAccount: boolean) {
+  return row && !source ? initialSheetDraft(row, testAccount) : null;
+}
+
 function sheetGroups(feed: Props["feed"], rows: Props["rows"], teachers: Props["teachers"]) {
   const roleRecords = completeHourRecords({ lessons: feed.items, schedules: feed.scheduleEvents }, feed.month);
   const groups = completeHourGroups(roleRecords, (record) => record.teacherKey);
@@ -69,26 +73,27 @@ function sheetGroups(feed: Props["feed"], rows: Props["rows"], teachers: Props["
       ambiguous: student.group.some((event) => event.issues.some((issue) => /姓名|身份|冲突|未分配|缺少学生|异常/u.test(issue))),
     }));
     const source = sourceBlocked(row, feed);
-    const draft = row && !source ? initialSheetDraft(row) : null;
+    const testAccount = rosterTestAccount(summary?.teacherId, feed.items, feed.scheduleEvents);
+    const draft = openDraft(row, source, testAccount);
     const teacherId = activeTeacher(draft, row);
     const zeroHourSourceKeys = payrollZeroHourSourceKeys(records, draftKeys);
-    return { id, row, detail, name, draft, branch, source, teacherId, zeroHourSourceKeys };
+    return { id, row, detail, name, testAccount, draft, branch, source, teacherId, zeroHourSourceKeys };
   }).filter((group) => group.detail.length && (group.row?.sourceHours !== 0 || group.detail.some((item) => item.excluded && item.hours)));
 }
 type Group = ReturnType<typeof sheetGroups>[number] & { suggestion?: Suggestions };
 
 function matchingTerms(draft: SheetDraft, basis?: Suggestions) {
   if (draft.currency && draft.currency !== basis?.currency) return;
-  return basis;
+  return basis && draft.detailRates.length ? withoutZeroRates(basis) : basis;
 }
 function previewRate(draft: SheetDraft, sourceKey: string, basis?: Suggestions) {
   const override = draft.detailRates.find((d) => d.sourceKey === sourceKey);
   const value = override?.rate ?? draft.rate;
-  if (value) return validSheetRate(value) ? Number(value) : undefined;
+  if (value) return draftRate({ ...draft, rate: value });
   return basis?.rates.get(sourceKey);
 }
 function referenceLabel(draft: SheetDraft, values: SalaryPreview) {
-  return Boolean((!draft.currency && values.currency) || (!draft.rate && values.rate && !draft.detailRates.length) || (!draft.tier && values.tier));
+  return Boolean((!draft.currency && values.currency) || (!draft.rate && values.rate !== undefined && !draft.detailRates.length) || (!draft.tier && values.tier));
 }
 function preview(group: Group, draft: SheetDraft | null, item: Group["detail"][number], grade: string): SalaryPreview | undefined {
   if (!draft || !item.sourceKey || item.excluded || !group.teacherId) return;
@@ -164,7 +169,7 @@ function NoteCells({ draft, item, update }: { draft: SheetDraft; item: Detail; u
   };
   return <>
     <td><SheetInput maxLength={48} {...fieldProps(`${item.name} 年级`, item.grade, (v) => set("grade", v), item.issues.includes("grade"))}
-      placeholder={item.preview?.grade || "待补"} />{!item.grade && item.preview?.grade && <small>腾讯总表参考</small>}
+      placeholder={item.preview?.grade || (draftRate(draft) === 0 ? "—" : "待补")} />{!item.grade && item.preview?.grade && <small>腾讯总表参考</small>}
       {review &&
         <small>人工核对腾讯总表 · {review}</small>}</td>
     <td><SheetInput maxLength={250} {...fieldProps(`${item.name} 薪资备注`, item.note, (v) => set("note", v))} /></td>
@@ -173,11 +178,12 @@ function NoteCells({ draft, item, update }: { draft: SheetDraft; item: Detail; u
 
 function BankFields({ draft, update, span }: { draft: SheetDraft; update: Update; span: number }) {
   const domestic = draft.currency === "CNY";
+  const missing = (value: string) => !!draft.currency && draftRate(draft) !== 0 && !value.trim();
   const account = <SheetInput key="account" type="text" className={styles.account} maxLength={100} {...fieldProps("收款账号", draft.bankAccount,
-    (bankAccount) => update({ bankAccount }), Boolean(draft.currency && !draft.bankAccount.trim()))} />;
+    (bankAccount) => update({ bankAccount }), missing(draft.bankAccount))} />;
   const bank = draft.currency === "AUD"
-    ? <SheetInput key="bsb" maxLength={20} {...fieldProps("BSB", draft.bankBsb, (bankBsb) => update({ bankBsb }), !draft.bankBsb.trim())} />
-    : <SheetInput key="bank" maxLength={100} {...fieldProps("开户行", draft.bankName, (bankName) => update({ bankName }), !!draft.currency && !draft.bankName.trim())} />;
+    ? <SheetInput key="bsb" maxLength={20} {...fieldProps("BSB", draft.bankBsb, (bankBsb) => update({ bankBsb }), missing(draft.bankBsb))} />
+    : <SheetInput key="bank" maxLength={100} {...fieldProps("开户行", draft.bankName, (bankName) => update({ bankName }), missing(draft.bankName))} />;
   return <>
     <td rowSpan={span}><label>{domestic ? "银行账号" : draft.currency === "AUD" ? "BSB" : "开户行"}{domestic ? account : bank}</label></td>
     <td rowSpan={span}><label>{domestic ? "开户行" : "收款账号"}{domestic ? bank : account}</label></td>
@@ -190,12 +196,17 @@ function previousBank(group: Group, draft: SheetDraft) {
   return canUse ? group.suggestion?.bank : undefined;
 }
 
+function tierPlaceholder({ suggestion }: Group, draft: SheetDraft) {
+  if (suggestion?.tier && (!draft.currency || suggestion.currency === draft.currency)) return `上月 ${suggestion.tier}`;
+  return draftRate(draft) === 0 ? "—" : "待补";
+}
+
 function TeacherFields({ draft, group, issues, update, span }: { draft: SheetDraft; group: Group; issues: string[]; update: Update; span: number }) {
   const bank = previousBank(group, draft);
   const readOnly = useContext(ReadOnly);
   return <>
     <td rowSpan={span}><SheetInput maxLength={80} {...fieldProps("薪资分层", draft.tier, (tier) => update({ tier }), issues.includes("tier"))}
-      placeholder={group.suggestion?.tier && (!draft.currency || group.suggestion.currency === draft.currency) ? `上月 ${group.suggestion.tier}` : "待补"} /></td>
+      placeholder={tierPlaceholder(group, draft)} /></td>
     <BankFields draft={draft} update={update} span={span} />
     <td rowSpan={span}><SheetInput maxLength={250} {...fieldProps("付款备注", draft.paymentNote, (paymentNote) => update({ paymentNote }))} />
       {bank && !readOnly && <button className="text-button" type="button" title="上月已锁定记录，仅供核对。请与签约资料确认后保存。"
@@ -240,7 +251,7 @@ function applySuggestion(group: Group, draft: SheetDraft) {
   if (!group.suggestion) return;
   const basis = matchingTerms(draft, group.suggestion);
   const fields = termChanges(draft, basis);
-  if ((draft.currency || fields.currency) && !draft.rate && basis?.rate) fields.rate = String(basis.rate);
+  if ((draft.currency || fields.currency) && !draft.rate && basis?.rate !== undefined) fields.rate = String(basis.rate);
   const annotations = gradeChanges(group, draft, group.suggestion);
   if (annotations) fields.annotations = annotations;
   return Object.keys(fields).length ? fields : undefined;
@@ -283,7 +294,7 @@ function DetailRate({ draft, item, update, first }: { draft: SheetDraft; item: D
     update({ detailRates });
   };
   return <td>{first && <label>默认时薪<SheetInput inputMode="decimal" maxLength={12}
-    {...fieldProps("本月时薪", draft.rate, (rate) => update({ rate }), !validSheetRate(draft.rate))} /></label>}
+    {...fieldProps("本月时薪", draft.rate, (rate) => update({ rate }), draftRate(draft) === undefined)} /></label>}
     {!item.excluded && !!hours && item.sourceKey && <SheetInput inputMode="decimal" maxLength={12}
       {...fieldProps(`${item.name} 明细时薪`, value, set, !!value && !validSheetRate(value))}
       placeholder={draft.rate ? `默认 ${draft.rate}` : "单独时薪"} />}</td>;
@@ -306,7 +317,7 @@ function show(v?: number | null) {
 }
 
 function rateHint(item: Detail) {
-  if (item.issues.includes("rate") && item.preview?.reference && item.preview?.rate) {
+  if (item.issues.includes("rate") && item.preview?.reference && item.preview.rate !== undefined) {
     return <small>上月 {item.preview.rate} {item.preview.currency} / 小时</small>;
   }
 }
@@ -330,13 +341,13 @@ function Amounts({ row, settlement, span }: { row?: PayrollDisplayRow; settlemen
 
 function subtotal(item: Detail, draft: SheetDraft, priced: boolean) {
   const rate = priced && item.sourceKey ? previewRate(draft, item.sourceKey) : undefined;
-  return show(item.excluded || !rate || item.hours === null ? null : item.hours * rate);
+  return show(item.excluded || rate === undefined || item.hours === null ? null : item.hours * rate);
 }
 
 function teacherProjection(row: Group["row"], draft: SheetDraft | null) {
-  const rate = draft && validSheetRate(draft.rate) ? Number(draft.rate) : undefined;
+  const rate = draft ? draftRate(draft) : undefined;
   const details = draft?.detailRates.map((r) => ({ ...r, rate: validSheetRate(r.rate) ? Number(r.rate) : NaN }));
-  const settlement = row && rate && draft?.currency ? payrollSettlement(row.sourceHours ?? -1, rate, row.hourAdjustment, details) : null;
+  const settlement = row && rate !== undefined && draft?.currency ? payrollSettlement(row.sourceHours ?? -1, rate, row.hourAdjustment, details) : null;
   return { rate, settlement };
 }
 

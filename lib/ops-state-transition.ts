@@ -1,7 +1,7 @@
 import { sameTeacherEvidence } from "./jiaowubao-completed-lesson-payroll-evidence";
 import { currentBranchReview } from "./payroll-branch-review";
-import { payrollAdjustmentReview, payrollSettlement, validDetailRates, validHourAdjustment } from "./payroll-settlement";
-import { salaryBlockReason, validSalaryAnnotations, validSheetRate } from "./payroll-sheet-editor";
+import { linesCoverHours, linesMatchPayable, payrollAdjustmentReview, payrollSettlement, validDetailRates, validHourAdjustment } from "./payroll-settlement";
+import { isTestAccountName, salaryBlockReason, confirmedZeroRate, validSalaryAnnotations, validSheetRate } from "./payroll-sheet-editor";
 import { isLessonDuration } from "./lesson-duration";
 import { meetingIdForOccurrenceValue } from "./bbb-analytics";
 import {
@@ -1291,6 +1291,7 @@ function assertPayrollSummary(summary: RecordValue) {
   }
   const detailRates = summary.detailRates;
   if (detailRates !== undefined && (!hasEvidenceOnlyLines || !validDetailRates(detailRates, lines))) invalid("明细时薪无效。");
+  if (summary.rateRange[0] === 0 && Array.isArray(detailRates) && detailRates.length) invalid("0 元时薪不能与明细时薪同时使用。");
   const adjustment = summary.hourAdjustment;
   if (adjustment !== undefined && (summary.source !== "jiaowubao-completed-lessons" || !hasEvidenceOnlyLines || !validHourAdjustment(adjustment))) {
     invalid("调整须对应教务宝教师课时，填写有效的增减课时和原因。");
@@ -1406,7 +1407,38 @@ function approvalSource(current: RecordValue, next: RecordValue) {
 }
 
 function hasPayrollTerms(next: RecordValue) {
-  return Array.isArray(next.lines) && !!next.lines.length && Array.isArray(next.rateRange) && Number(next.rateRange[0]) > 0;
+  return Array.isArray(next.lines) && !!next.lines.length && Array.isArray(next.rateRange)
+    && (Number(next.rateRange[0]) > 0 || confirmedZeroRate(next));
+}
+
+// Teacher evidence rows are priced by salaryBlockReason. Every other row must price its own hours.
+function hasUnpricedHours(next: RecordValue) {
+  const lines = next.lines as RecordValue[];
+  if (lines.some((line) => line.evidenceOnly === true)) return false;
+  const [defaultRate] = next.rateRange as unknown[];
+  const taught = lines.filter((line) => line.hours !== 0);
+  const hours = Number(next.lessons) + Number(next.trialLessons);
+  const total = Number(next.teacherTotalHours ?? hours);
+  // Lesson hours can be gross of a reversal, so compare them with the lines in the same direction only.
+  const gross = taught.filter((line) => Math.sign(Number(line.hours)) === Math.sign(hours));
+  if (taught.length) return taught.some((line) => !(Number(line.rate) > 0)) || !linesCoverHours(gross, hours) || !linesMatchPayable(taught, total, next.source);
+  return (hours !== 0 || total !== 0) && !(Number(defaultRate) > 0);
+}
+
+function mixesZeroRate(next: RecordValue) {
+  const paid = (rate: unknown) => Number(rate) > 0;
+  return next.amount !== 0 || (next.rateRange as unknown[]).some(paid) || (next.lines as RecordValue[]).some((line) => paid(line.rate));
+}
+
+function assertPayrollRate(next: RecordValue, teacherName: unknown) {
+  const approving = next.status !== "需核对";
+  if ((next.rateRange as unknown[])[0] === 0) {
+    if (mixesZeroRate(next)) invalid("0 元时薪不能与明细时薪或金额同时使用。");
+    const confirming = approving || next.source === "jiaowubao-completed-lessons";
+    if (confirming && !isTestAccountName(teacherName)) invalid("只有测试账号可以确认 0 元时薪，请填写正数时薪。");
+    return;
+  }
+  if (approving && hasUnpricedHours(next)) invalid("请先确认全部课时的时薪。只有测试账号可以确认 0 元。");
 }
 
 function assertPayrollLockTransition(current: RecordValue | undefined, next: RecordValue) {
@@ -1449,8 +1481,8 @@ function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, 
       forbidden("新增薪资记录不能使用重复 ID。");
     }
   }
-  const teacherIds = new Set(rowsFor(rows, "teachers")
-    .map((teacher) => requiredText(teacher.id, "teacher.id")));
+  const teacherNames = new Map(rowsFor(rows, "teachers")
+    .map((teacher) => [requiredText(teacher.id, "teacher.id"), teacher.name]));
   const nextSummaryList = [...nextSummaries.values()].flat();
   for (const [id, nextGroup] of nextSummaries) {
     const currentGroup = currentSummaries.get(id) ?? [];
@@ -1473,9 +1505,10 @@ function assertPayrollTransition(currentPayload: unknown, nextPayload: unknown, 
         if (requiredText(existing.teacherId, "payroll.teacherId") !== nextTeacherId) {
           forbidden("已有薪资记录不能更换老师。");
         }
-      } else if (!teacherIds.has(nextTeacherId)) {
+      } else if (!teacherNames.has(nextTeacherId)) {
         forbidden("新增薪资记录必须选择现有老师。");
       }
+      assertPayrollRate(summary, teacherNames.get(nextTeacherId));
 
       const pairChanged = !existing
         || existing.teacherId !== summary.teacherId
