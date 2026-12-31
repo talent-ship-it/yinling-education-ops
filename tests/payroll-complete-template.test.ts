@@ -463,6 +463,51 @@ test("draft filters exclude schedule-only hours and split partially eligible stu
   }
 });
 
+test("a saved teacher and reference in the same currency keep separate hours and payment totals", async () => {
+  const b = fixture();
+  const next = { ...teacher, teacherId: "teacher-2", sourceTeacherId: "source-2", teacherName: "Teacher Two", sourceTeacherName: "Teacher Two" };
+  const pair = workbook({ ...b, lessons: [...b.lessons, { ...b.lessons[0], sourceKey: "lesson-2", calendarId: "cal-2", teachers: [next] }],
+    schedules: [...b.schedules, { ...b.schedules[0], sourceKey: "schedule-2", calendarId: "cal-2", teachers: [{ ...next, sourceTeacherHours: 2 }] }] });
+  const locked = { ...pair.rows[0], status: "已锁定", lockedBy: "manager", lockedAt: "2026-10-02T00:00:00Z", paymentMode: "payable" as const,
+    hourlyRate: 35, amount: 35, sourceHours: 1, payrollHours: 1, currency: "CNY" as const };
+  const preview = { currency: "CNY" as const, grade: "Y7", gradeReference: true, rate: 42, reference: true };
+  const review = new Map([[pair.rows[1].teacherKey, [{ sourceKey: "lesson-2", draft: "included" as const, issues: ["branch"], preview }]]]);
+  const input = { ...pair, exportMode: "salary_month" as const, rows: [locked, pair.rows[1]], template: {}, review };
+  const [main, pending] = await sheets(input);
+  const subtotal = main.rows.find((r) => String(r[1]).includes("国内小计"))!;
+  assert.deepEqual([subtotal[3], subtotal[7]], [3, 35]);
+  assert.equal(main.rows.find((r) => String(r[0]).includes("本月总计"))?.[7], "缺少数据");
+  const row = main.rows.find((r) => r[1] === "Teacher Two")!;
+  assert.deepEqual(row.slice(3, 8), [2, 42, "待锁定", 2, "待锁定"]);
+  assert.match(String(row[8]), /Y7.*腾讯/su);
+  assert.equal(pending.rows.length, 4);
+  assert.equal(pending.rows[3][0], "Teacher Two");
+  assert.doesNotMatch(JSON.stringify(row), /PRIVATE|987654/u);
+});
+
+test("draft template restores the region, grade, reference rate and hours without unlocking pay", async () => {
+  const data = workbook(fixture());
+  const review = new Map([[data.rows[0].teacherKey, [{ sourceKey: "lesson-1", draft: "included" as const,
+    issues: ["branch"], preview: { currency: "CNY" as const, grade: "Y9", tier: "Tier A", rate: 36, reference: true } }]]]);
+  const input = { ...data, exportMode: "salary_month" as const, template: {}, review,
+    evidence: { ...data.evidence!, dataThrough: "2026-09-20", provisional: true } };
+  const [main, pending] = await sheets(input);
+  const detail = main.rows.find((r) => r[1] === "Teacher One")!;
+  assert.deepEqual(detail.slice(3, 8), [1, 36, "待锁定", 1, "待锁定"]);
+  assert.match(String(detail[8]), /Y9/);
+  assert.equal(detail[9], "Tier A");
+  assert.match(String(detail[12]), /上月/);
+  assert.equal(main.rows.find((r) => String(r[1]).includes("国内小计"))?.[3], 1);
+  assert.equal(main.rows.find((r) => String(r[0]).includes("合计"))?.[3], 1);
+  assert.equal(main.rows.find((r) => String(r[0]).includes("合计"))?.[7], "缺少数据");
+  assert.equal(pending.rows.length, 4);
+  assert.doesNotMatch(JSON.stringify(main), /PRIVATE|987654/u);
+  const denied = new Map([[data.rows[0].teacherKey, [{ ...review.get(data.rows[0].teacherKey)![0], draft: "excluded" as const }]]]);
+  const [rejected] = await sheets({ ...input, review: denied });
+  assert.doesNotMatch(JSON.stringify(rejected), /Tier A|Y9|PRIVATE/u);
+  assert.equal(rejected.rows.find((r) => r[1] === "Teacher One")?.[4], "缺少数据");
+});
+
 test("monthly review exports the actual cutoff and filterable pending hours without payroll data", async () => {
   const base = salaryInput();
   const input = { ...base, template: {}, evidence: { ...base.evidence!, dataThrough: "2026-09-20", provisional: true },

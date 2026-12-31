@@ -10587,8 +10587,8 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       if (cutoff) {
         requestConfirmation({
           title: "导出月中核对表",
-          detail: `${activePayrollMonth}-01 至 ${cutoff} · 仅核对已结课课时。`,
-          items: ["包含全部教师和待核对明细，筛选不影响导出。", "不含工资或收款资料。整月更新后再核实并锁定。"],
+          detail: `${activePayrollMonth}-01 至 ${cutoff} · 按教师薪资模板导出。`,
+          items: ["包含全部教师、时薪参考与待核对明细，筛选不影响导出。", "不含应付金额或收款资料。整月更新后再核实并锁定。"],
           confirmLabel: "确认导出核对表",
           onConfirm: () => exportCurrentPayroll("salary_month", {}, review),
         });
@@ -10598,7 +10598,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       requestConfirmation({
         title: "导出教师工资表",
         detail: `${activePayrollMonth} · 导出整月，包含已锁定教师的工资和收款资料。`,
-        items: [rates, "筛选不影响导出。未锁定仅列课时，不会发款。", "待核对或缺少所需汇率时，整月人民币合计标记为缺少数据。"],
+        items: [rates, "筛选不影响导出。未锁定行可列参考时薪，不含应付金额和收款资料。", "待核对或缺少所需汇率时，整月人民币合计标记为缺少数据。"],
         confirmLabel: "确认导出工资表",
         onConfirm: () => exportCurrentPayroll("salary_month", template, review),
       });
@@ -10695,6 +10695,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         {!payrollAdvanced && sheetFeed && (
           <Suspense fallback={<p role="status">正在打开薪资工作表…</p>}>
             <PayrollSheet key={activePayrollMonth} feed={sheetFeed} rows={monthPayroll} teachers={payrollSourceTeachers}
+              history={payroll} students={students}
               operator={sessionOperator} stamp={sheetStamp} state={payrollSheetState} setState={setPayrollSheetState}
               busy={jiaowubaoCompletedLessonExporting || jiaowubaoCompletedLessonSyncing || jiaowubaoCompletedLessonLoading || jiaowubaoCompletedLessonError || payrollUndoing}
               canExport={canExportSheet} exportSheet={confirmSheetExport} save={savePayrollSheet}

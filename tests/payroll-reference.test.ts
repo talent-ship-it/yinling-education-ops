@@ -1,0 +1,95 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { referenceRows, sheetReferences } from "../lib/payroll-reference";
+import type { XlsxRow } from "../lib/xlsx-reader";
+
+function line(index: number, ...items: (number | string | null)[]): XlsxRow {
+  return { index, cells: items.map((value, i) => ({ column: i + 1, row: index, reference: String.fromCharCode(65 + i) + index,
+    type: value === null ? "blank" : typeof value === "number" ? "number" : "string", value })) };
+}
+const head = [line(1, "2026年12月薪资统计表"), line(2, "国内教师薪资"),
+  line(3, "序号", "教师姓名", "学生姓名", "课时（小时)", "课时费单价（小时）")];
+const old = line(4, 1, "H Tea", "Student A", 2, 25, null, null, null, "Y1", "A", "PRIVATE");
+const record = { name: "Student A（关联待核对）", sourceKey: "s", studentId: "aa", trial: false, excluded: false, ambiguous: false };
+const target = { id: "internal:tt", teacherId: "tt", name: "H Tea", detail: [record] };
+const period = "2027-01";
+const master = { id: "aa", name: "Student A", importSource: "master", masterSourceKey: "key", year: "Year 10" };
+const data = (lines: XlsxRow[]) => referenceRows(period, [...head, ...lines]);
+
+test("teacher and student references are scoped to one prior month, never old grades or bank cells", () => {
+  const basis = data([old]);
+  const info = sheetReferences(period, [target], [], [master], basis, new Map([["student a", "Year 10"]])).get(target.id)!;
+  assert.equal(info.currency, "CNY");
+  assert.equal(info.rate, 25);
+  assert.equal(info.tier, "A");
+  assert.equal(info.grades.get("s"), "Year 10");
+  assert.doesNotMatch(JSON.stringify([...basis]), /PRIVATE|Y1"/);
+  assert.throws(() => referenceRows("2027-02", [...head, old]));
+  assert.throws(() => referenceRows(period, [line(1, "2026年12月薪资统计表 · 月中核对"), ...head.slice(1), old]));
+});
+
+test("unlocked exports, contradictory student identities and teacher-wide price changes stay unconfirmed", () => {
+  const unsigned = line(4, 1, "H Tea", "Student A", 2, 25, "待锁定", 2, "待锁定", null, "A", null, null, "含上月参考，待核对");
+  assert.equal(sheetReferences(period, [target], [], [], data([unsigned])).get(target.id)?.currency, undefined);
+  const other = line(5, null, null, "Another", 1, 27);
+  const hint = sheetReferences(period, [target], [], [], data([old, other])).get(target.id)!;
+  assert.equal(hint.rates.get("s"), 25);
+  assert.equal(hint.rate, undefined);
+  const second = { ...master, id: "second", masterSourceKey: "second" };
+  const clash = sheetReferences(period, [target], [], [master, second], data([old])).get(target.id)!;
+  assert.equal(clash.rates.size, 0);
+  assert.equal(clash.grades.size, 0);
+  const existing = { ...record, name: "Student A", identity: "source-A" };
+  const otherClass = { ...target, id: "internal:z", teacherId: "z", name: "Teacher Z",
+    detail: [{ ...existing, studentId: "bb", identity: "source-B", sourceKey: "other" }] };
+  const sameName = sheetReferences(period, [{ ...target, detail: [existing] }, otherClass], [], [], data([old]));
+  assert.equal(sameName.get(target.id)?.rates.size, 0);
+});
+
+test("only the current roster supplies a grade, never the local student snapshot or a trial", () => {
+  const live = new Map([["student a", "Year 11"]]);
+  const hint = (records: typeof record[], grades?: Map<string, string>) =>
+    sheetReferences(period, [{ ...target, detail: records }], [], [master], undefined, grades).get(target.id)?.grades.get("s");
+  assert.equal(hint([record]), undefined);
+  assert.equal(hint([record], live), "Year 11");
+  for (const changed of [{ trial: true }, { excluded: true }, { ambiguous: true }]) {
+    assert.equal(hint([{ ...record, ...changed }], live), undefined);
+  }
+});
+
+test("incomplete prior prices keep exact pair hints but cannot establish a uniform teacher rate", () => {
+  for (const value of [null, "待核实", 0]) {
+    const other = line(5, null, null, "Another", 1, value);
+    const hint = sheetReferences(period, [target], [], [], data([old, other])).get(target.id)!;
+    assert.equal(hint.rates.get("s"), 25);
+    assert.equal(hint.rate, undefined);
+  }
+});
+
+test("reject price reuse across students, trials, duplicate teachers, formula cells and conflicts", () => {
+  for (const changed of [{ name: "Other" }, { trial: true }, { ambiguous: true }, { excluded: true }]) {
+    const group = { ...target, detail: [{ ...record, ...changed }] };
+    assert.equal(sheetReferences(period, [group], [], [], data([old])).get(target.id)?.rates.size ?? 0, 0);
+  }
+  const dupe = { ...target, id: "internal:tt2", teacherId: "tt2" };
+  assert.equal(sheetReferences(period, [target, dupe], [], [], data([old])).get(target.id)?.currency, undefined);
+  const stale = { ...old, cells: old.cells.map((c) => c.column === 5 ? { ...c, formula: "=1" } : c) };
+  for (const source of [[stale], [old, line(5, null, null, "Student A", 2, 29)], [old, line(5, 2, "H Tea", "Student A", 2, 25)]]) {
+    assert.equal(sheetReferences(period, [target], [], [], data(source)).get(target.id)?.rate, undefined);
+  }
+});
+
+test("one matched pair cannot become a uniform price for another learner, and locked history uses IDs", () => {
+  const detail = [record, { ...record, sourceKey: "b", name: "Student B", studentId: "bb" }];
+  const mixed = sheetReferences(period, [{ ...target, detail }], [], [], data([old])).get(target.id)!;
+  assert.equal(mixed.rate, undefined);
+  assert.equal(mixed.rates.get("s"), 25);
+  assert.equal(mixed.rates.has("b"), false);
+  const last = { month: "2026-12", teacherId: "tt", status: "已锁定", currency: "AUD" as const, rateRange: [30],
+    lockedBy: "admin", lockedAt: "2027-01-01", lines: [{ studentId: "aa", isTrial: false }] };
+  assert.equal(sheetReferences(period, [target], [last], []).get(target.id)?.rate, 30);
+  assert.equal(sheetReferences(period, [target], [{ ...last, teacherId: "other" }], []).get(target.id)?.rate, undefined);
+  assert.equal(sheetReferences(period, [target], [{ ...last, status: "需核对" }], []).get(target.id)?.rate, undefined);
+  assert.equal(sheetReferences(period, [target], [last], [], data([old])).get(target.id)?.currency, undefined);
+  assert.equal(sheetReferences(period, [target], [], [{ ...master, importSource: "manual_trial" }]).get(target.id)?.grades.size ?? 0, 0);
+});

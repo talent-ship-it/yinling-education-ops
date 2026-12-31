@@ -7,7 +7,9 @@ import { commitSheetEdits, conversionRates, initialSheetDraft, issueLabels, shee
   type SheetDraft, type SheetFocus, type SheetVersion } from "@/lib/payroll-sheet-editor";
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollTeacher } from "@/lib/payroll-branch-review";
-import type { SalaryRates, SalaryReview } from "@/lib/payroll-export";
+import type { SalaryPreview, SalaryRates, SalaryReview } from "@/lib/payroll-export";
+import { gradeQueries, gradeResponse, referenceRows, sheetReferences, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { melbourneHourDate } from "@/lib/monthly-hour-period";
 import type { JiaowubaoCompletedLessonFeed } from "./jiaowubao-completed-month-evidence";
 import type { PayrollDisplayRow, PayrollRow } from "./operations-client";
 import styles from "./payroll-sheet.module.css";
@@ -23,6 +25,7 @@ type Drafts = Map<string, SheetDraft>;
 export type SheetState = { stamp: string; edits: Drafts };
 type Props = {
   feed: JiaowubaoCompletedLessonFeed; rows: PayrollDisplayRow[]; teachers: PayrollTeacher[]; operator: string;
+  history: PayrollRow[]; students: MasterStudent[];
   state: SheetState; stamp: string; setState: (state: SheetState) => void;
   canExport: boolean; busy: boolean; exportSheet: (rates: SalaryRates, review: SalaryReview) => void;
   save: (updater: (rows: PayrollRow[]) => PayrollRow[]) => Promise<void>;
@@ -38,6 +41,15 @@ function sourceBlocked(row: PayrollDisplayRow | undefined, feed: Props["feed"]) 
     || row.sourceRevision !== feed.revision || row.sourceProjectionRevision !== feed.projectionRevision;
 }
 
+function singleStudent(group: ReturnType<typeof completeHourRecords>) {
+  const ids = new Set(group.flatMap((event) => event.lessons.map((lesson) => lesson.studentId)));
+  return ids.size === 1 ? [...ids][0] : undefined;
+}
+
+function activeTeacher(draft: SheetDraft | null, row?: PayrollDisplayRow) {
+  return draft && row?.status !== "已锁定" ? row?.teacherId : undefined;
+}
+
 function sheetGroups(feed: Props["feed"], rows: Props["rows"], teachers: Props["teachers"]) {
   const roleRecords = completeHourRecords({ lessons: feed.items, schedules: feed.scheduleEvents }, feed.month);
   const groups = completeHourGroups(roleRecords, (record) => record.teacherKey);
@@ -50,14 +62,40 @@ function sheetGroups(feed: Props["feed"], rows: Props["rows"], teachers: Props["
     const name = row?.teacherName ?? records[0].teacherName;
     const branch = summary?.branchDraft;
     const detail = payrollStudentDetails(records, branch?.keys).map((student) => ({ ...student,
+      studentId: singleStudent(student.group), identity: student.group[0].studentKey, trial: student.binding.trial,
       ambiguous: student.group.some((event) => event.issues.some((issue) => /姓名|身份|冲突|未分配|缺少学生|异常/u.test(issue))),
     }));
     const source = sourceBlocked(row, feed);
     const draft = row && !source ? initialSheetDraft(row) : null;
-    return { id, row, detail, name, draft, branch, source };
+    const teacherId = activeTeacher(draft, row);
+    return { id, row, detail, name, draft, branch, source, teacherId };
   }).filter((group) => group.detail.length && (group.row?.sourceHours !== 0 || group.detail.some((item) => item.excluded && item.hours)));
 }
-type Group = ReturnType<typeof sheetGroups>[number];
+type Group = ReturnType<typeof sheetGroups>[number] & { suggestion?: Suggestions };
+
+function matchingTerms(draft: SheetDraft, basis?: Suggestions) {
+  if (draft.currency && draft.currency !== basis?.currency) return;
+  return basis;
+}
+function previewRate(draft: SheetDraft, sourceKey: string, basis?: Suggestions) {
+  if (draft.rate) return validSheetRate(draft.rate) ? Number(draft.rate) : undefined;
+  return basis?.rates.get(sourceKey);
+}
+function referenceLabel(draft: SheetDraft, values: SalaryPreview) {
+  return Boolean((!draft.currency && values.currency) || (!draft.rate && values.rate) || (!draft.tier && values.tier));
+}
+function preview(group: Group, draft: SheetDraft | null, item: Group["detail"][number], grade: string): SalaryPreview | undefined {
+  if (!draft || !item.sourceKey || item.excluded || !group.teacherId) return;
+  const basis = matchingTerms(draft, group.suggestion);
+  const values = previewValues(draft, item.sourceKey, basis);
+  const suggestedGrade = group.suggestion?.grades.get(item.sourceKey);
+  return { ...values, reference: referenceLabel(draft, values), grade: grade || suggestedGrade, gradeReference: !grade && !!suggestedGrade };
+}
+function previewValues(draft: SheetDraft, sourceKey: string, basis?: Suggestions) {
+  const currency = draft.currency || basis?.currency;
+  const rate = currency ? previewRate(draft, sourceKey, basis) : undefined;
+  return { currency, rate, tier: draft.tier || basis?.tier };
+}
 
 function displayRows(group: Group, draft: SheetDraft | null, fx: SalaryRates) {
   return group.detail.map((item) => {
@@ -67,13 +105,13 @@ function displayRows(group: Group, draft: SheetDraft | null, fx: SalaryRates) {
       source: item.excluded, branch: !!group.branch, excluded: group.branch?.excluded ?? 0, grade, fx,
     }) : ["source"];
     if (item.ambiguous && !issues.includes("source")) issues.push("source");
-    return { ...item, id: group.id, issues, grade, note };
+    return { ...item, id: group.id, issues, grade, note, preview: preview(group, draft, item, grade) };
   });
 }
-// Export only issue codes from the entire worksheet. Never copy unsaved inputs or private draft values.
+// Use the whole committed worksheet plus whitelisted suggestions. Exclude unsaved changes and payment details.
 function reviewFlags(groups: Group[], rates: SalaryRates): SalaryReview {
   return new Map(groups.map((group) => [group.id, displayRows(group, group.draft, rates).map((item) => ({
-    sourceKey: item.sourceKey, issues: item.issues,
+    sourceKey: item.sourceKey, issues: item.issues, preview: item.preview,
     draft: !group.draft ? "absent" as const : item.excluded ? "excluded" as const : "included" as const,
   }))]));
 }
@@ -105,7 +143,8 @@ function NoteCells({ draft, item, update }: { draft: SheetDraft; item: Detail; u
     update({ annotations });
   };
   return <>
-    <td><SheetInput maxLength={48} {...fieldProps(`${item.name} 年级`, item.grade, (v) => set("grade", v), item.issues.includes("grade"))} /></td>
+    <td><SheetInput maxLength={48} {...fieldProps(`${item.name} 年级`, item.grade, (v) => set("grade", v), item.issues.includes("grade"))}
+      placeholder={item.preview?.grade || "待补"} />{!item.grade && item.preview?.grade && <small>腾讯总表参考</small>}</td>
     <td><SheetInput maxLength={250} {...fieldProps(`${item.name} 薪资备注`, item.note, (v) => set("note", v))} /></td>
   </>;
 }
@@ -125,7 +164,8 @@ function BankFields({ draft, update, span }: { draft: SheetDraft; update: Update
 
 function TeacherFields({ draft, group, issues, update, span }: { draft: SheetDraft; group: Group; issues: string[]; update: Update; span: number }) {
   return <>
-    <td rowSpan={span}><SheetInput maxLength={80} {...fieldProps("薪资分层", draft.tier, (tier) => update({ tier }), issues.includes("tier"))} /></td>
+    <td rowSpan={span}><SheetInput maxLength={80} {...fieldProps("薪资分层", draft.tier, (tier) => update({ tier }), issues.includes("tier"))}
+      placeholder={group.suggestion?.tier && (!draft.currency || group.suggestion.currency === draft.currency) ? `上月 ${group.suggestion.tier}` : "待补"} /></td>
     <BankFields draft={draft} update={update} span={span} />
     <td rowSpan={span}><SheetInput maxLength={250} {...fieldProps("付款备注", draft.paymentNote, (paymentNote) => update({ paymentNote }))} /></td>
     <td rowSpan={span}>{group.branch ? group.branch.excluded ? <span className={styles.flag}>另有 {group.branch.excluded} 节待核</span> : <>
@@ -157,24 +197,60 @@ function gridStatus(row: PayrollDisplayRow | undefined, dirty: boolean, issues: 
   return issues.length ? "待核对" : row.status;
 }
 
+function termChanges(draft: SheetDraft, basis?: Suggestions) {
+  const fields: Partial<SheetDraft> = {};
+  if (!basis?.currency) return fields;
+  if (!draft.currency && !draft.bankAccount && !draft.bankName && !draft.bankBsb) fields.currency = basis.currency;
+  if (!draft.tier && basis.tier) fields.tier = basis.tier;
+  return fields;
+}
+function applySuggestion(group: Group, draft: SheetDraft) {
+  if (!group.suggestion) return;
+  const basis = matchingTerms(draft, group.suggestion);
+  const fields = termChanges(draft, basis);
+  if ((draft.currency || fields.currency) && !draft.rate && basis?.rate) fields.rate = String(basis.rate);
+  const annotations = gradeChanges(group, draft, group.suggestion);
+  if (annotations) fields.annotations = annotations;
+  return Object.keys(fields).length ? fields : undefined;
+}
+function gradeChanges(group: Group, draft: SheetDraft, basis: Suggestions) {
+  let changed = false;
+  const annotations = [...draft.annotations];
+  for (const { sourceKey, binding } of group.detail) {
+    if (!sourceKey) continue;
+    const grade = basis.grades.get(sourceKey);
+    const i = annotations.findIndex((a) => a.sourceKey === sourceKey);
+    if (!grade || annotations[i]?.grade) continue;
+    if (i < 0) annotations.push({ sourceKey, binding, grade, note: "" });
+    else annotations[i] = { ...annotations[i], grade };
+    changed = true;
+  }
+  return changed ? annotations : undefined;
+}
+
 function NameCell({ number, draft, group, span, update, dirty, issues, actions }: {
   number: number; draft: SheetDraft | null; group: Group; span: number; update: Update; dirty: boolean; issues: string[]; actions: ReactNode;
 }) {
+  const reference = draft && applySuggestion(group, draft);
+  const readOnly = useContext(ReadOnly);
   return <th rowSpan={span} scope="rowgroup">
     <div className={styles.identity}><small>{number}</small>{draft ? <SheetInput maxLength={100} {...fieldProps("教师姓名", draft.teacherName,
       (teacherName) => update({ teacherName }), issues.includes("name"))} /> : <strong>{group.name}</strong>}</div>
-    <div className={styles.status}><span>{gridStatus(group.row, dirty, issues)}</span>{actions}</div>
+    <div className={styles.status}><span>{gridStatus(group.row, dirty, issues)}</span>{actions}
+      {reference && <button type="button" className="text-button" disabled={readOnly}
+        title="带入空白项，需核实后保存。全部学生逐项对应且上月同价才带入统一时薪。" onClick={() => update(reference)}>采用参考</button>}</div>
   </th>;
 }
 
-function RateCells({ draft, update, span, issues, readOnly }: {
+function RateCells({ draft, update, span, issues, readOnly, suggestion }: {
+  suggestion?: Suggestions;
   draft: SheetDraft; update: Update; span: number; issues: string[]; readOnly: boolean;
 }) {
   return <>
     <td rowSpan={span}><SheetInput inputMode="decimal" maxLength={12} {...fieldProps("本月时薪", draft.rate, (rate) => update({ rate }), issues.includes("rate"))} /></td>
     <td rowSpan={span}><select disabled={readOnly} aria-label="结算地区与币种" value={draft.currency} aria-invalid={issues.includes("currency")}
       onChange={(event) => update({ currency: event.target.value as SheetDraft["currency"], bankAccount: "", bankName: "", bankBsb: "" })}>
-      <option value="" disabled>待选择</option>{Object.entries(currencies).map(([code, label]) => <option value={code} key={code}>{label}</option>)}
+      <option value="" disabled>{suggestion?.currency ? `上月 · ${currencies[suggestion.currency]}` : "待选择"}</option>{Object.entries(currencies).map(([code, label]) => <option value={code} key={code}>{label}</option>)}
     </select>{issues.includes("fx") && <small className={styles.flag}>缺汇率</small>}</td>
   </>;
 }
@@ -186,6 +262,7 @@ function show(v?: number | null) {
 function Learner({ item, source }: { item: Detail; source: boolean }) {
   return <>
     <td className={item.issues.includes("source") ? styles.flag : ""}>{item.name.replaceAll("（关联待核对）", "")}
+      {item.issues.includes("rate") && item.preview?.rate && <small>上月 {item.preview.rate} {item.preview.currency} / 小时</small>}
       {item.excluded ? <small>未计入草稿</small> : item.ambiguous || source ? <small>来源待核对</small> : null}</td>
     <td className={styles.number}>{item.hours ?? "待核"}</td>
   </>;
@@ -223,7 +300,7 @@ function TeacherRows({ group, draft, details, number, actions, update, dirty, re
       {!i && <NameCell {...priced} number={number} draft={draft} dirty={dirty} actions={actions} group={group} />}
       <Learner item={item} source={!draft} />
       {!draft ? <td colSpan={12} className={styles.flag}>仅列来源课时，需核对教师身份或课节资料</td> : <>
-        {!i && <RateCells {...priced} draft={draft} readOnly={readOnly} />}
+        {!i && <RateCells {...priced} draft={draft} readOnly={readOnly} suggestion={group.suggestion} />}
         <td className={styles.number}>{subtotal(item, previewRate)}</td>
         {!i && <Amounts row={row} settlement={settlement} span={span} />}
         {item.excluded || !item.sourceKey ? <td colSpan={2}>来源待核对</td> : <NoteCells draft={draft} item={item} update={update} />}
@@ -240,9 +317,12 @@ function rateInfo(aud: string, nzd: string) {
     return { rates: {}, error: "每种汇率须为正数，最多六位小数。" };
   }
 }
-function prepareGroups(props: Pick<Props, "feed" | "rows" | "teachers">) {
+function prepareGroups(props: Pick<Props, "feed" | "rows" | "teachers" | "history" | "students">, basis?: SalaryBasis,
+  roster?: ReadonlyMap<string, string>): Group[] | null {
   try {
-    return sheetGroups(props.feed, props.rows, props.teachers);
+    const groups = sheetGroups(props.feed, props.rows, props.teachers);
+    const references = sheetReferences(props.feed.month, groups, props.history, props.students, basis, roster);
+    return groups.map((group) => ({ ...group, suggestion: references.get(group.id) }));
   } catch {
     return null;
   }
@@ -285,8 +365,66 @@ function useSheetViewport(filter: string, teacher: string, page: number, empty: 
   return viewport;
 }
 
+function useReferences(month: string, source: string) {
+  const [data, setData] = useState<{ source: string; basis: SalaryBasis }>();
+  const [loading, setLoading] = useState(false);
+  const [problem, setProblem] = useState("");
+  const load = async (file: File) => {
+    setLoading(true);
+    setProblem("");
+    setData(undefined);
+    try {
+      const maxArchiveBytes = 6 * 1024 * 1024;
+      if (file.size > maxArchiveBytes || !/\.xlsx$/iu.test(file.name)) throw new Error();
+      const { readLocalXlsx } = await import("@/lib/xlsx-reader");
+      const book = await readLocalXlsx(new Uint8Array(await file.arrayBuffer()), { limits: {
+        maxArchiveBytes, maxTotalUncompressedBytes: 16 * 1024 * 1024, maxRowsPerWorksheet: 12000, maxCellsPerWorksheet: 160000,
+      } });
+      const basis = referenceRows(month, book.worksheets[0].rows);
+      setData({ source, basis });
+    } catch {
+      setProblem("无法读取。请选上月完整薪资模板（.xlsx，6 MB 以内），首张表须含教师分区。");
+    } finally { setLoading(false); }
+  };
+  return { basis: data?.source === source ? data.basis : undefined, loading, problem, load,
+    clear: () => { setData(undefined); setProblem(""); } };
+}
+
+async function loadGrades(month: string, items: Props["feed"]["items"], signal: AbortSignal) {
+  const pupils = gradeQueries(items);
+  if (!pupils.length) return new Map<string, string>();
+  const response = await fetch("/api/payroll/grades", { method: "POST", cache: "no-store", signal,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ month, pupils }) });
+  if (!response.ok) throw new Error("grade_lookup_failed");
+  return gradeResponse(month, pupils, await response.json());
+}
+
+function useRoster(feed: Props["feed"], source: string) {
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{ id: string; grades?: Map<string, string> }>();
+  const { month, items } = feed;
+  const active = feed.state === "complete" && month === melbourneHourDate().slice(0, 7);
+  const id = active ? JSON.stringify([source, attempt]) : "";
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 75000);
+    let current = true;
+    void loadGrades(month, items, controller.signal).then((grades) => {
+      if (current) setResult({ id, grades });
+    }).catch(() => { if (current) setResult({ id }); }).finally(() => clearTimeout(timeout));
+    return () => { current = false; clearTimeout(timeout); controller.abort(); };
+  }, [id, month, items]);
+  const resolved = active && result?.id === id;
+  return { loading: active && !resolved, grades: resolved ? result.grades : undefined,
+    failed: resolved && !result.grades, retry: () => setAttempt((n) => n + 1) };
+}
+
 function useSheet(props: Props) {
-  const { feed, rows, teachers, state: { edits, stamp }, busy } = props;
+  const { feed, rows, teachers, history, students, state: { edits, stamp }, busy } = props;
+  const source = JSON.stringify([feed.month, feed.revision, feed.projectionRevision, props.operator]);
+  const refs = useReferences(feed.month, source);
+  const roster = useRoster(feed, source);
   const [teacher, setTeacher] = useState("");
   const [filter, setFilter] = useState("");
   const [focus, setFocus] = useState<SheetFocus>();
@@ -295,11 +433,12 @@ function useSheet(props: Props) {
   const [page, setPage] = useState(1);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const groups = useMemo(() => prepareGroups({ feed, rows, teachers }), [feed, rows, teachers]);
+  const groups = useMemo(() => prepareGroups({ feed, rows, teachers, history, students }, refs.basis, roster.grades),
+    [feed, rows, teachers, history, students, refs.basis, roster.grades]);
   const list = groups ?? [];
   const { rates, error: rateError } = rateInfo(aud, nzd);
   const stale = edits.size > 0 && stamp !== props.stamp;
-  const blocked = busy || saving || stale;
+  const blocked = busy || saving || stale || refs.loading;
   const visible = selection(list, edits, rates, teacher, filter, focus);
   const pages = Math.max(1, Math.ceil(visible.length / perPage));
   const current = Math.min(pages, page);
@@ -327,13 +466,42 @@ function useSheet(props: Props) {
   };
   const uses = (currency: string) => list.some((g) => (edits.get(g.id) ?? g.draft)?.currency === currency);
   return { groups, edits, teacher, setTeacher, visible, changePage, filter, setFilter, aud, setAud, nzd, setNzd, uses,
-    save, error, saving, blocked, reset, stale, rates, rateError, displayed, current, pages, update };
+    save, refs, roster, error: error || refs.problem, saving, blocked, reset, stale, rates, rateError, displayed, current, pages, update };
+}
+
+function GradeStatus({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disabled: boolean }) {
+  const { roster, groups } = ctx;
+  if (roster.loading) return <small role="status">正在核对腾讯年级…</small>;
+  if (roster.failed) return <small role="alert">腾讯年级未核实，未使用旧年级。<button className="text-button" type="button"
+    disabled={disabled} onClick={roster.retry}>重试</button></small>;
+  if (!roster.grades) return null;
+  const grades = groups?.reduce((n, group) => n + (group.suggestion?.grades.size ?? 0), 0) ?? 0;
+  return <small role="status">{grades} 条有腾讯年级参考</small>;
+}
+function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
+  const file = useRef<HTMLInputElement>(null);
+  const { refs, blocked, edits, groups } = ctx;
+  const disabled = blocked || edits.size > 0;
+  const matches = groups?.filter((group) => group.suggestion?.currency).length ?? 0;
+  const prices = groups?.reduce((n, group) => n + (group.suggestion?.rates.size ?? 0), 0) ?? 0;
+  return <>
+    <GradeStatus ctx={ctx} disabled={disabled} />
+    <input hidden ref={file} type="file" accept=".xlsx" aria-label="选择上月薪资表" onChange={(e) => {
+      const item = e.target.files?.[0];
+      e.target.value = "";
+      if (item && !disabled) void refs.load(item);
+    }} />
+    <button type="button" disabled={disabled} className="text-button" title="本机匹配上月薪资表，不上传文件或导入银行资料"
+      onClick={() => file.current?.click()}>{refs.loading ? "正在匹配…" : refs.basis ? "更换上月表" : "参考上月表"}</button>
+    {refs.basis && <button type="button" className="text-button" disabled={disabled} onClick={refs.clear}>移除参考</button>}
+    {(refs.basis || matches > 0) && <small role="status">{matches} 位有地区参考，{prices} 条有时薪参考 · 导出时标明来源</small>}
+  </>;
 }
 
 function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props: Props }) {
   const { groups, edits, teacher, setTeacher, changePage, filter, setFilter, save, saving, blocked, reset, rates, rateError } = ctx;
   if (!groups) return null;
-  const disabled = [blocked, !props.canExport, !!edits.size, !!rateError].some(Boolean);
+  const disabled = [blocked, ctx.roster.loading, !props.canExport, !!edits.size, !!rateError].some(Boolean);
   return (<div className={styles.toolbar}>
       <SelectTeacher groups={groups} selected={teacher} set={(id) => { setTeacher(id); changePage(1); }} />
       <label className={styles.picker}><Filter size={14} aria-hidden /><select aria-label="筛选问题单元格" value={filter}
@@ -342,6 +510,7 @@ function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props:
         {Object.entries(issueLabels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
       </select></label>
       {(filter || teacher) && <button type="button" className="text-button" onClick={() => { setFilter(""); setTeacher(""); changePage(1); }}>清除筛选</button>}
+      <ReferencePicker ctx={ctx} />
       <div className={styles.spacer} />
       {edits.size > 0 && <button type="button" className="text-button" disabled={saving} onClick={reset}>放弃修改</button>}
       <button type="button" className="secondary-button" disabled={blocked || !edits.size} onClick={() => void save()}>
@@ -370,7 +539,7 @@ export default function PayrollSheet(props: Props) {
     <SheetToolbar ctx={ctx} props={props} />
     <div className={styles.meta}>
       <span role="status">{visible.length} / {groups.length} 位老师 · {visible.reduce((n, item) => n + item.details.length, 0)} 条明细</span>
-      <span>{props.feed.provisional ? "月中仅核对课时，整月更新后可锁定" : "未锁定只导出课时"}</span>
+      <span>{props.feed.provisional ? "月中核对 · 整月更新后可锁定" : "锁定后导出应付金额和收款资料"}</span>
       <div className={styles.spacer} />
       <span>本次导出汇率</span>
       <Exchange code="AUD" value={aud} set={setAud} required={uses("AUD")} />

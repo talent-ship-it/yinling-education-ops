@@ -30,6 +30,7 @@
     "@fullcalendar/timegrid": "6.1.21",
     "@tesseract.js-data/chi_sim": "1.0.0",
     "@tesseract.js-data/eng": "1.0.0",
+    "csv-parse": "7.0.3",
     "fast-xml-parser": "^5.10.1",
     "lucide-react": "^1.25.0",
     "luxon": "3.7.2",

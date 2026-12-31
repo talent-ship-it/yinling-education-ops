@@ -202,6 +202,50 @@ function validWorkbookEntries(overrides: Partial<Record<string, string>> = {}): 
 const errorCode = (code: XlsxReadError["code"]) =>
   (error: unknown) => error instanceof XlsxReadError && error.code === code;
 
+test("local references decode numeric XML characters once in the salary template title", async () => {
+  const { readLocalXlsx } = await import("../lib/xlsx-reader");
+  const sheet1 = `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is>
+    <t>2026&#24180;11&#x6708; &amp;#24180;</t></is></c></row></sheetData></worksheet>`;
+  const result = await readLocalXlsx(makeZip(validWorkbookEntries({ sheet1 })));
+  assert.equal(result.worksheets[1].rows[0].cells[0].value, "2026年11月 &#24180;");
+});
+
+test("shared formula followers cannot supply cached rates to the next payroll month", async () => {
+  const { readLocalXlsx } = await import("../lib/xlsx-reader");
+  const { referenceRows, sheetReferences } = await import("../lib/payroll-reference");
+  const label = (ref: string, value: string) => `<c r="${ref}" t="inlineStr"><is><t>${value}</t></is></c>`;
+  const sheet1 = `<worksheet><sheetData>
+    <row r="1">${label("A1", "2026年11月薪资统计表")}</row>
+    <row r="2">${label("A2", "国内教师薪资")}</row>
+    <row r="3">${label("A3", "序号")}${label("B3", "教师姓名")}${label("C3", "学生姓名")}${label("E3", "课时费单价（小时）")}</row>
+    <row r="4"><c r="A4"><v>1</v></c>${label("B4", "Teacher")}${label("C4", "A")}<c r="D4"><v>1</v></c>
+      <c r="E4"><f t="shared" si="0" ref="E4:E5">D4*15</f><v>15</v></c></row>
+    <row r="5">${label("C5", "B")}<c r="D5"><v>2</v></c><c r="E5"><f t="shared" si="0"/><v>25</v></c></row>
+    <row r="6">${label("C6", "C")}<c r="D6"><v>1</v></c><c r="E6"><f/><v>30</v></c></row>
+  </sheetData></worksheet>`;
+  const bytes = makeZip(validWorkbookEntries({ sheet1 }));
+  const target = { id: "internal:1", teacherId: "1", name: "Teacher",
+    detail: [{ name: "B", sourceKey: "lesson", trial: false, ambiguous: false, excluded: false }] };
+  for (const book of [await readLocalXlsx(bytes), readXlsx(bytes)]) {
+    const rows = book.worksheets[1].rows;
+    const history = referenceRows("2026-12", rows);
+    const hint = sheetReferences("2026-12", [target], [], [], history).get(target.id)!;
+    assert.equal(hint.rate, undefined);
+    assert.equal(hint.rates.size, 0);
+    assert.deepEqual(rows.slice(3).map((row) => row.cells.find((cell) => cell.column === 5)?.formula), ["D4*15", "", ""]);
+  }
+});
+
+test("local worksheet reads deflated data with the same validation and size limits", async () => {
+  const { readLocalXlsx } = await import("../lib/xlsx-reader");
+  const inputs = validWorkbookEntries().map((p) => ({ ...p, compression: "deflate" as const }));
+  const bytes = makeZip(inputs);
+  assert.deepEqual(await readLocalXlsx(bytes), readXlsx(bytes));
+  await assert.rejects(readLocalXlsx(bytes, { limits: { maxArchiveBytes: 100 } }), errorCode("archive_too_large"));
+  await assert.rejects(readLocalXlsx(makeZip(inputs.map((entry) =>
+    entry.name === "xl/workbook.xml" ? { ...entry, declaredUncompressedSize: 3 } : entry))));
+});
+
 test("reads workbook-order worksheets and row/column-order typed cells without evaluating formulas", () => {
   const workbook = readXlsx(makeZip(validWorkbookEntries()));
 
