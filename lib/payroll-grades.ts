@@ -97,7 +97,9 @@ function conflicts(pupils: Pupil[]) {
 }
 
 function codeMatches(code: string, member: string, ids: Map<string, number>) {
-  return !code || (ids.get(code) === 1 && /^\d+$/u.test(code) && code === member);
+  // Name-only matching is safe only when the roster has no row claiming this member.
+  if (!code) return !ids.has(member.trim());
+  return ids.get(code) === 1 && /^\d+$/u.test(code) && code === member;
 }
 /** Return only positional grade hints to the authorised caller. Never return the roster. */
 export function payrollGrades(pupils: Pupil[], rows: string[][]) {

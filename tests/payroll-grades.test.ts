@@ -47,6 +47,18 @@ test("grade references require a unique full name, consistent member and compati
   assert.deepEqual(payrollGrades([{ ...pupil, original: "Alex林小红" }], [roster]), [null]);
 });
 
+test("a blank code on a name match cannot hide another roster row claiming the lesson member", () => {
+  const byName = [roster[0], roster[1], roster[2], ""];
+  const owner = ["Other Student", "VIC", "Y7", pupil.member];
+  const duplicate = ["Third Student", "VIC", "Y9", pupil.member];
+  const lookup = (...rows: string[][]) => payrollGrades([pupil], rows);
+  assert.deepEqual(lookup(byName, owner), [null]);
+  assert.deepEqual(lookup(owner, duplicate, byName), [null]);
+  assert.deepEqual(lookup(byName, ["", "", "", pupil.member]), [null]);
+  assert.deepEqual(lookup(byName, [owner[0], owner[1], owner[2], "43"]), ["Y8"]);
+  assert.deepEqual(lookup(roster), ["Y8"]);
+});
+
 test("only read verified A:C and AA, rejecting missing cells, a moved header or an incomplete page", async () => {
   const rows = [["姓名", "所在地", "年级", "教务宝学员编号"], roster];
   const calls: number[][] = [];
