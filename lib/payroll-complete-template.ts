@@ -4,9 +4,9 @@ import { payrollBranchDrafts } from "./payroll-branch-review";
 import { teacherSalarySheet } from "./payroll-teacher-sheet";
 import { format as f } from "./payroll-sheet-format";
 import { issueLabels, validSheetRate } from "./payroll-sheet-editor";
-import { payrollSettlement } from "@/lib/payroll-settlement";
+import { detailPrice, detailRatesMatch, payrollSettlement, validDetailRates } from "@/lib/payroll-settlement";
 import type { PayrollExportRow, PayrollWorkbookExport, SalaryPreview } from "@/lib/payroll-export";
-import { completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
+import { branchCoverage, completeHourAttendance, completeHourGroups, completeHourRecords, completeHourSum, missingBranchIssue, type CompleteHourRecord } from "@/lib/payroll-complete-hours";
 
 type Value = string | number | null;
 type Cell = Readonly<{ value: Value; style: number; formula?: string }>;
@@ -90,6 +90,12 @@ function agreesWithPayroll(settled: ReturnType<typeof payrollSettlement>, row: P
   return settled?.hours === row.payrollHours && settled.amount === row.amount;
 }
 
+function checkDetailPricing(row: PayrollExportRow, records: CompleteHourRecord[]) {
+  if (row.detailRates && (!validDetailRates(row.detailRates, row.lines) || !detailRatesMatch(row.detailRates, payrollStudentDetails(records)))) {
+    throw new Error("明细时薪与老师课时不一致，请重新核对。");
+  }
+}
+
 function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourRecord[]) {
   if (!row || row.paymentMode === "review_only") return null;
   const source = total(records);
@@ -98,7 +104,8 @@ function checkedSalary(row: PayrollExportRow | undefined, records: CompleteHourR
   if (!rate || source === null || source !== row.sourceHours || !records.every(salaryRoleIsComplete)) {
     throw new Error("工资导出需要已锁定的老师和完整课时。");
   }
-  const settlement = payrollSettlement(source, rate, row.hourAdjustment);
+  checkDetailPricing(row, records);
+  const settlement = payrollSettlement(source, rate, row.hourAdjustment, row.detailRates);
   if (!agreesWithPayroll(settlement, row)) {
     throw new Error("计薪课时或薪资不一致，请重新核对。");
   }
@@ -155,11 +162,15 @@ function salaryBankColumns(pay: SalaryPay) {
   return [pay.currency === "AUD" ? pay.bankBsb : pay.bankName, pay.bankAccount];
 }
 
-function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPay, index: number) {
-  const { students, name } = teacher;
-  const details = pay.hourAdjustment
+function salaryLines(students: SalaryTeacher["students"], pay: SalaryPay) {
+  return pay.hourAdjustment
     ? [...students, { name: "计薪课时调整", hours: pay.hourAdjustment.hours, note: pay.hourAdjustment.reason }]
     : students;
+}
+
+function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPay, index: number) {
+  const { students, name } = teacher;
+  const details = salaryLines(students, pay);
   const start = rows.length + 1;
   const end = start + details.length - 1;
   const color = 8 + ((index - 1) % 3) * 2;
@@ -169,8 +180,9 @@ function appendTeacherRows(rows: Cell[][], teacher: SalaryTeacher, pay: SalaryPa
     const n = rows.length + 1;
     const head = n === start;
     if (detail.hours === null) throw new Error("缺少计薪明细课时。");
-    const sub = Number((detail.hours * pay.hourlyRate).toFixed(6));
-    const line = [cell(detail.name, color + 1), cell(detail.hours, 21), cell(pay.hourlyRate, 20),
+    const price = detailPrice(pay, "sourceKey" in detail ? detail.sourceKey : undefined);
+    const sub = Number((detail.hours * price).toFixed(6));
+    const line = [cell(detail.name, color + 1), cell(detail.hours, 21), cell(price, 20),
       calculated(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>0),D${n}*E${n},"${missing}")`, sub)];
     const note = cell([head && pay.branchReview ? `已核实分校 · ${pay.branchReview.branch}` : "", detail.note].filter(Boolean).join(" · ") || null, 14);
     if (!head) {
@@ -296,10 +308,12 @@ function rawSheet(records: CompleteHourRecord[]): Sheet {
   const rows = [header(["课节ID", "日期", "时间", "老师姓名", "角色", "老师课时", "教务宝原始学生/账号", "解析学生姓名", "课程名称", "签到状态", "试听", "结课状态", "数据来源"])];
   for (const record of records) {
     const attendance = record.lessons.length === 1 ? record.lessons[0].attendanceTitle ?? "签到待核对" : completeHourAttendance([record]);
+    const source = [record.source, ...record.issues];
+    if (!record.issues.includes(missingBranchIssue) && branchCoverage(record.lessons)) source.push("分校来源缺失");
     rows.push([
       cell(record.calendarId), cell(record.date), cell(record.time), cell(record.teacherName), cell(record.role), hours(record.hours),
       cell(record.originalNames), cell(record.studentName), cell(record.course), cell(attendance),
-      cell(record.trial ? "是" : "否"), cell("已结课"), cell([record.source, ...record.issues].join("；")),
+      cell(record.trial ? "是" : "否"), cell("已结课"), cell(source.join("；")),
     ]);
   }
   const widths = [13, 13, 14, 21, 11, 12, 28, 28, 36, 12, 8, 12, 24];
@@ -311,6 +325,8 @@ function sourceSheet(input: PayrollWorkbookExport, records: CompleteHourRecord[]
   const roleHours = total(records);
   const studentHours = completeHourSum(evidence.lessons.map((lesson) => lesson.hours));
   const coverage = monthlyHourCoverage(input.month, evidence.dataThrough, evidence.provisional);
+  const coverageNote = branchCoverage(evidence.lessons);
+  const otherIssues = records.filter((record) => record.issues.some((issue) => issue !== missingBranchIssue));
   const summary: [string, Value][] = [
     ["数据来源", `教务宝｜${coverage.start} 至 ${coverage.end}｜${coverage.provisional ? "月中核对版，不用于锁定薪资" : "完整月份"}｜已结课双源快照`],
     ["提取方式", "教务宝开放 API：query_schedule_list 老师角色课时；query_lesson_list 学生、课程与签到记录。"],
@@ -319,6 +335,8 @@ function sourceSheet(input: PayrollWorkbookExport, records: CompleteHourRecord[]
     ["试听/测试账号或课程标识课节", count(records.filter((record) => record.trial))],
     ["汇总规则", "按老师角色课时逐节汇总到老师—学生；小组课合列学生且只计一次角色课时，不按学生人数重复或拆分。缺失、冲突待核对，不用学生课时或排课时长代替。"],
     ["试听规则", "保留来源试听标记、共享试听账号或课程中的试听/测试标识。共享账号解析姓名是待核对候选；原始账号保留在《课节原始明细》。"],
+    ...(coverageNote ? [["分校来源", `${coverageNote}。在《课节原始明细》筛选“数据来源”含“分校来源缺失”的行，按课节ID核对。`] as [string, Value]] : []),
+    ["分校缺失以外待核对课节", new Set(otherIssues.map((record) => record.calendarId)).size],
     ["历史关联", "历史消课未提供分校时，只有唯一课节编号且日期、时间、课程、班级及老师角色资料一致，才展示待核对的候选学生关联；角色课时是来源值，不是已核准的学生分摊课时。其他来源冲突将角色课时与学生证据分行保留。"],
     ["核验结果", roleHours === null ? "存在未知老师课时，汇总待核对；不得据此锁定薪资。" : input.exportMode === "salary_month"
       ? `老师角色课时合计 ${roleHours} 小时，不含计薪调整。`

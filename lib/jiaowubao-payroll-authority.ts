@@ -1,6 +1,11 @@
+import { verifyPayrollTeacherRevisions } from "./payroll-teacher-revision";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { branchBlockReason, currentBranchReview, payrollTeachers } from "./payroll-branch-review";
+import { completeHourRecords, payrollStudentDetails, payrollZeroHourSourceKeys, type CompleteHourRecord } from "./payroll-complete-hours";
+import { salaryValueSupplied, validSalaryAnnotations } from "./payroll-sheet-editor";
+import { detailRatesMatch, validDetailRates } from "./payroll-settlement";
+import type { SalaryAnnotation } from "./payroll-export";
 
 import { readJiaowubaoCompletedLessonSnapshotRecord } from "@/lib/jiaowubao-completed-lessons";
 import { readJiaowubaoCompletedScheduleSnapshotRecord } from "@/lib/jiaowubao-completed-schedule";
@@ -88,10 +93,42 @@ async function readSource(month: string, revision: string, source: "lessons" | "
   return wrappers;
 }
 
+function annotationMatches(entry: SalaryAnnotation, binding: ReturnType<typeof payrollStudentDetails>[number]["binding"]) {
+  return entry.binding ? isDeepStrictEqual(entry.binding, binding) : binding.sourceKeys.length === 1;
+}
+
+function verifyGrades(annotations: SalaryAnnotation[], detail: ReturnType<typeof payrollStudentDetails>) {
+  const grades = new Map(annotations.map((a) => [a.sourceKey, a]));
+  for (const { sourceKey, binding, excluded } of detail) {
+    const entry = grades.get(sourceKey);
+    if (excluded || !entry || !salaryValueSupplied(entry.grade) || !annotationMatches(entry, binding)) fail();
+  }
+}
+
+function verifyPricing(row: JsonRecord, detail: ReturnType<typeof payrollStudentDetails>) {
+  const rates = row.detailRates;
+  if (rates !== undefined && (!validDetailRates(rates, detail) || !detailRatesMatch(rates, detail))) fail();
+  if (row.status === "需核对") return;
+  const lines = row.lines as JsonRecord[];
+  if (!validSalaryAnnotations(row.annotations, lines)) fail();
+  verifyGrades(row.annotations as SalaryAnnotation[], detail);
+}
+
+function monthlyRoles(projection: ReturnType<typeof projectJiaowubaoCompletedLessonRecords>, month: string) {
+  const groups = new Map<string, CompleteHourRecord[]>();
+  for (const item of completeHourRecords({ lessons: projection.items, schedules: projection.scheduleEvents }, month)) {
+    const records = groups.get(item.teacherKey) ?? [];
+    records.push(item);
+    groups.set(item.teacherKey, records);
+  }
+  return groups;
+}
+
 export function assertJiaowubaoPayrollProjectedSummary(
   row: JsonRecord,
   projection: ReturnType<typeof projectJiaowubaoCompletedLessonRecords>,
   teachers = payrollTeachers(projection),
+  roles?: ReturnType<typeof monthlyRoles>,
 ) {
   const summaries = teachers.filter((summary) => summary.teacherId === row.teacherId);
   if (summaries.length !== 1) fail();
@@ -101,7 +138,7 @@ export function assertJiaowubaoPayrollProjectedSummary(
     || summary.unresolvedLessonCount !== 0 || summary.unresolvedTrialLessonCount !== 0
     || summary.missingStudentDisplayNameCount !== 0) fail();
   if (row.branchReview !== undefined && (!summary.branchDraft || !currentBranchReview(row.branchReview, row))) fail();
-  if (row.status !== "需核对" && branchBlockReason(summary, row)) fail();
+  if (row.status !== "需核对" && (summary.sourceHours <= 0 || branchBlockReason(summary, row))) fail();
   const sourceKeys = summary.branchDraft?.keys ?? projection.teacherEvidenceSourceKeys.get(summary.identityKey);
   if (!sourceKeys || !Array.isArray(row.lines) || row.lines.length !== sourceKeys.size) fail();
   const items = new Map(projection.items.map((item) => [item.sourceKey, item]));
@@ -120,6 +157,13 @@ export function assertJiaowubaoPayrollProjectedSummary(
   }
   if (row.sourceHours !== summary.sourceHours || row.sourceLessonCount !== summary.sourceLessonCount
     || row.trialLessons !== summary.trialSourceHours) fail();
+  if (row.zeroHourSourceKeys !== undefined || row.detailRates !== undefined || (row.annotations !== undefined && row.status !== "需核对")) {
+    if (typeof row.month !== "string") fail();
+    const group = (roles ?? monthlyRoles(projection, row.month)).get(summary.identityKey);
+    if (!group?.length) fail();
+    if (!isDeepStrictEqual(row.zeroHourSourceKeys, payrollZeroHourSourceKeys(group, sourceKeys))) fail();
+    verifyPricing(row, payrollStudentDetails(group, sourceKeys));
+  }
 }
 
 export async function assertJiaowubaoPayrollAuthority(input: Readonly<{
@@ -157,6 +201,12 @@ export async function assertJiaowubaoPayrollAuthority(input: Readonly<{
     });
     const projection = projectJiaowubaoCompletedLessonRecords({ records, scheduleRecords, stateRows: input.stateRows });
     const teachers = payrollTeachers(projection);
-    rows.forEach((row) => assertJiaowubaoPayrollProjectedSummary(row, projection, teachers));
+    const roles = monthlyRoles(projection, month);
+    rows.forEach((row) => assertJiaowubaoPayrollProjectedSummary(row, projection, teachers, roles));
+    try {
+      await verifyPayrollTeacherRevisions(rows, projection, month, revision, teachers);
+    } catch {
+      fail();
+    }
   }
 }

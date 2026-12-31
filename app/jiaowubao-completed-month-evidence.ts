@@ -2,6 +2,7 @@
 
 import { melbourneHourDate, monthlyHourCoverage } from "@/lib/monthly-hour-period";
 
+import { payrollTeacherRevisions } from "@/lib/payroll-teacher-revision";
 import {
   reconcileJiaowubaoCompletedLessonEvidence,
   type JiaowubaoCompletedLessonMatch,
@@ -60,6 +61,7 @@ export type JiaowubaoCompletedLessonFeed = Readonly<{
   publishedAt: string | null;
   dataThrough?: string | null;
   provisional?: boolean;
+  teacherRevisions?: ReadonlyMap<string, string>;
   /** Source revision and this mapping revision must both match across pages. */
   projectionRevision: string | null;
   items: readonly JiaowubaoCompletedLessonFeedItem[];
@@ -73,6 +75,20 @@ export type JiaowubaoCompletedLessonFeed = Readonly<{
   unmatchedTeacherCount: number;
   ambiguousTeacherCount: number;
 }>;
+
+function samePayrollMappings(current: JiaowubaoCompletedLessonFeed, fresh: JiaowubaoCompletedLessonFeed) {
+  const left = current.teacherRevisions;
+  const right = fresh.teacherRevisions;
+  return !!left?.size && !!right && left.size === right.size
+    && left.size === current.teachers.length && right.size === fresh.teachers.length
+    && [...left].every(([id, value]) => right.get(id) === value);
+}
+
+export async function withPayrollTeacherRevisions(feed: JiaowubaoCompletedLessonFeed): Promise<JiaowubaoCompletedLessonFeed> {
+  if (feed.state !== "complete" || !feed.revision || !feed.projectionRevision) return feed;
+  const teacherRevisions = await payrollTeacherRevisions(feed, feed.month, feed.revision);
+  return Object.freeze({ ...feed, teacherRevisions });
+}
 
 export function jiaowubaoCompletedMonthEvidenceReadyForExport(input: Readonly<{
   feed: JiaowubaoCompletedLessonFeed | null;
@@ -96,11 +112,8 @@ export function jiaowubaoCompletedMonthEvidenceReadyForPayrollLock(
     && input.month < melbourneHourDate().slice(0, 7);
 }
 
-/**
- * Export may proceed only when the freshly re-read dual-source snapshot is
- * exactly the version already reviewed in the UI. Publication time is
- * informational; source and projection revisions pin the actual evidence.
- */
+/** Each read must be globally consistent. Across reads, matching teacher evidence
+ * can also prove the reviewed month's mappings despite unrelated roster writes. */
 export function jiaowubaoCompletedMonthEvidenceMatchesExportVersion(input: Readonly<{
   current: JiaowubaoCompletedLessonFeed | null;
   fresh: JiaowubaoCompletedLessonFeed | null;
@@ -116,7 +129,7 @@ export function jiaowubaoCompletedMonthEvidenceMatchesExportVersion(input: Reado
     && current.month === month
     && fresh.month === month
     && current.revision === fresh.revision
-    && current.projectionRevision === fresh.projectionRevision
+    && (current.projectionRevision === fresh.projectionRevision || samePayrollMappings(current, fresh))
     && current.rowCount === fresh.rowCount
     && current.scheduleRowCount === fresh.scheduleRowCount
     && current.dataThrough === fresh.dataThrough

@@ -130,6 +130,15 @@ function associationIssue(schedule: PayrollExportScheduleEvidence, lessons: read
   return null;
 }
 
+// Count learner evidence before expanding teacher roles.
+export function branchCoverage(lessons: readonly { branchId: string }[]) {
+  let missing = 0;
+  for (const lesson of lessons) if (isJiaowubaoCompletedLessonUnknownBranchId(lesson.branchId)) missing++;
+  if (!missing) return null;
+  const scope = missing === lessons.length ? "全表" : "部分";
+  return `${scope}分校缺失（${missing}/${lessons.length} 条消课记录）`;
+}
+
 export const missingBranchIssue = "分校来源缺失，学生关联为候选，待核对";
 
 function scheduleRecords(schedule: PayrollExportScheduleEvidence, lessons: readonly Lesson[], duplicateCalendar: boolean) {
@@ -191,7 +200,7 @@ function outsideDraft(record: CompleteHourRecord, keys?: ReadonlySet<string>) {
 }
 
 /** Bind notes and draft membership before combining repeated lessons for a learner. */
-export function payrollStudentDetails(records: readonly CompleteHourRecord[], draftKeys?: ReadonlySet<string>) {
+function payrollStudentGroups(records: readonly CompleteHourRecord[], draftKeys?: ReadonlySet<string>) {
   const key = (item: CompleteHourRecord) => JSON.stringify([item.studentKey, item.trial, outsideDraft(item, draftKeys)]);
   return completeHourGroups(records, key).map((group) => {
     const credits = group.filter((item) => item.credit);
@@ -200,7 +209,18 @@ export function payrollStudentDetails(records: readonly CompleteHourRecord[], dr
     const { trial, studentName } = group[0];
     const name = trial && !studentName.includes("（试听）") ? `${studentName}（试听）` : studentName;
     return { sourceKey: sourceKeys[0], binding: { trial, sourceKeys }, name, hours, group, excluded: outsideDraft(group[0], draftKeys) };
-  }).filter((item) => item.hours !== 0);
+  });
+}
+
+export function payrollZeroHourSourceKeys(records: readonly CompleteHourRecord[], draftKeys?: ReadonlySet<string>) {
+  if (!records.some((record) => record.hours === 0)) return;
+  const keys = payrollStudentGroups(records, draftKeys).filter((item) => !item.excluded && item.hours === 0)
+    .flatMap((item) => item.binding.sourceKeys).sort();
+  return keys.length ? keys : undefined;
+}
+
+export function payrollStudentDetails(records: readonly CompleteHourRecord[], draftKeys?: ReadonlySet<string>) {
+  return payrollStudentGroups(records, draftKeys).filter((item) => item.hours !== 0);
 }
 
 function lessonEvent(sourceKey: string) {

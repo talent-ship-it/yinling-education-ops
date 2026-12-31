@@ -1160,6 +1160,30 @@ test("payroll summary writes validate month, status, currency, amounts, teachers
   }, payrollLedger]), rejected);
 });
 
+test("server protects payroll lock even when an incomplete draft is marked ready", () => {
+  const lines = ["k1", "k2"].map((sourceKey) => ({ sourceKey, studentName: sourceKey, hours: 1, rate: 0, subtotal: 0, evidenceOnly: true }));
+  const row = { ...payrollSummary, section: "B2", source: "jiaowubao-completed-lessons", lines, lineCount: 2,
+    teacherTotalHours: 1, lessons: 1, trialLessons: 0, sourceHours: 1, teacherTotalAmount: 30, amount: 30,
+    currency: "AUD", bankBsb: "001234", bankAccount: "001122", rateRange: [30], status: "可审核",
+    annotations: [{ sourceKey: "k1", binding: { trial: false, sourceKeys: ["k1", "k2"] }, grade: "Y8", note: "" }] };
+  const approve = (changes: object) => {
+    const item = { ...row, ...changes };
+    transition("payroll", [item], [{ ...item, status: "已锁定", lockedBy: "admin", lockedAt: "2026-10-02T01:00:00Z" }]);
+  };
+  approve({});
+  const singleGrade = [{ sourceKey: "k1", grade: "Y8", note: "" }];
+  approve({ zeroHourSourceKeys: ["k2"], annotations: singleGrade });
+  assert.throws(() => approve({ sourceHours: 0, lessons: 0, teacherTotalHours: 0, amount: 0, teacherTotalAmount: 0 }), rejected);
+  assert.throws(() => approve({ zeroHourSourceKeys: ["k1", "k2"], annotations: [] }), rejected);
+  for (const missing of [{ bankBsb: "待核对" }, { bankAccount: 123 }, { bankAccount: "" }, { currency: "CNY" },
+    { annotations: [] }, { annotations: [{ sourceKey: "k1", grade: "Y8", note: "" }] }, { section: "教务宝已消课" }]) {
+    assert.throws(() => approve(missing), rejected);
+  }
+  const partial = { ...row, currency: undefined, status: "需核对", rateRange: [], teacherTotalAmount: 0, amount: 0 };
+  transition("payroll", [row], [partial]);
+  assert.throws(() => transition("payroll", [row], [{ ...partial, amount: 30, teacherTotalAmount: 30 }]), rejected);
+});
+
 test("completed Jiaowubao student evidence never multiplies a teacher payroll total", () => {
   const current = [payrollSummary, payrollLedger];
   const completedEvidence = {
@@ -1189,14 +1213,17 @@ test("completed Jiaowubao student evidence never multiplies a teacher payroll to
   };
   transition("payroll", current, [payrollSummary, completedEvidence, payrollLedger]);
   const adjusted = {
-    ...completedEvidence, currency: "NZD", hourAdjustment: { hours: -0.25, reason: "核减请假" },
+    ...completedEvidence, section: "B2", bankAccount: "0001", bankName: "Synthetic", bankBsb: "000012",
+    lines: completedEvidence.lines.map((line, i) => ({ ...line, sourceKey: `key${i}` })),
+    annotations: completedEvidence.lines.map((_, i) => ({ sourceKey: `key${i}`, grade: "Y7", note: "" })),
+    currency: "NZD", hourAdjustment: { hours: -0.25, reason: "核减请假" },
     amount: 52.5, teacherTotalAmount: 52.5,
   };
   transition("payroll", current, [payrollSummary, adjusted, payrollLedger]);
   const locked = { ...adjusted, status: "已锁定", lockedBy: "reviewer", lockedAt: "2026-10-02T00:00:00.000Z" };
   const withTeacher = (row: unknown) => [payrollSummary, row, payrollLedger];
   transition("payroll", withTeacher(adjusted), withTeacher(locked));
-  transition("payroll", withTeacher(locked), withTeacher(completedEvidence));
+  transition("payroll", withTeacher(locked), withTeacher({ ...completedEvidence, lines: adjusted.lines }));
   for (const change of [
     { bankBsb: "SYNTHETIC" }, { bankAccount: "CHANGED" }, { currency: "AUD" },
     { hourAdjustment: { hours: -0.5, reason: "更正" }, amount: 45, teacherTotalAmount: 45 },
@@ -1207,7 +1234,10 @@ test("completed Jiaowubao student evidence never multiplies a teacher payroll to
   }
   assert.throws(() => transition("payroll", current, withTeacher(locked)), rejected);
   const original = {
-    ...completedEvidence, sourceRevision: `sha256:${"a".repeat(64)}`, sourceProjectionRevision: `sha256:${"b".repeat(64)}`,
+    ...completedEvidence, section: "B2", bankAccount: "0001", bankName: "Synthetic", bankBsb: "000012",
+    lines: completedEvidence.lines.map((line, i) => ({ ...line, sourceKey: `key${i}` })),
+    annotations: completedEvidence.lines.map((_, i) => ({ sourceKey: `key${i}`, grade: "Y7", note: "" })),
+    sourceRevision: `sha256:${"a".repeat(64)}`, sourceProjectionRevision: `sha256:${"b".repeat(64)}`,
   };
   const branchReview = { teacherId: original.teacherId, month: original.month, branch: "North", reviewedBy: "Nixon",
     reviewedAt: "2026-08-12T12:00:00.000Z", sourceRevision: original.sourceRevision, sourceProjectionRevision: original.sourceProjectionRevision };

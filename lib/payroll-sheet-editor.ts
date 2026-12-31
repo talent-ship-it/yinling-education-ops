@@ -1,11 +1,14 @@
+import { pinPayrollWrite } from "./jiaowubao-completed-lesson-payroll-evidence";
 import { currentBranchReview, type PayrollBranchReview } from "./payroll-branch-review";
-import { payrollSettlement, type PayrollHourAdjustment } from "./payroll-settlement";
+import { payrollSettlement, validDetailRates, type PayrollDetailRate, type PayrollHourAdjustment } from "./payroll-settlement";
 import type { SalaryAnnotation, SalaryRates } from "./payroll-export";
 
 type Currency = "CNY" | "AUD" | "NZD";
 type BaseRow = {
+  detailRates?: readonly PayrollDetailRate[];
+  zeroHourSourceKeys?: readonly string[];
   id: string; teacherId: string; status: string; source?: string; sourceHours?: number | null;
-  sourceRevision?: string; sourceProjectionRevision?: string; month?: string;
+  sourceRevision?: string; sourceProjectionRevision?: string; sourceTeacherRevision?: string; month?: string;
   currency?: Currency; rateRange?: number[]; section?: string; teacherName?: string; branchReview?: PayrollBranchReview;
   hourAdjustment?: PayrollHourAdjustment; bankAccount?: string; bankBsb?: string; bankName?: string; paymentNote?: string;
   lines?: { sourceKey?: string; evidenceOnly?: boolean }[]; annotations?: readonly SalaryAnnotation[];
@@ -19,12 +22,20 @@ export function initialSheetDraft(row: BaseRow) {
     currency: row.currency ?? "" as Currency | "", bankName: clean(row.bankName), bankBsb: clean(row.bankBsb),
     bankAccount: clean(row.bankAccount), paymentNote: row.paymentNote ?? "", branch, verified: Boolean(branch),
     tier: ["教务宝已消课", "教师薪资"].includes(row.section ?? "") ? "" : clean(row.section),
+    detailRates: (row.detailRates ?? []).map((item) => ({ ...item, rate: String(item.rate) })),
     annotations: [...row.annotations ?? []],
   };
 }
 export type SheetDraft = ReturnType<typeof initialSheetDraft>;
 export type SheetEdit<T> = { original: T; sourceIndex: number | null; draft: SheetDraft; branchRequired: boolean; excluded: number };
-export type SheetVersion = { month: string; sourceRevision: string; sourceProjectionRevision: string; operator: string };
+export type SheetVersion = { month: string; sourceRevision: string; sourceProjectionRevision: string; operator: string; teacherRevisions?: ReadonlyMap<string, string> };
+
+export function regionChange(draft: SheetDraft, currency: SheetDraft["currency"]) {
+  const preserve = !draft.currency || draft.currency === currency;
+  return { currency, bankAccount: preserve ? draft.bankAccount : "",
+    bankBsb: preserve && currency === "AUD" ? draft.bankBsb : "",
+    bankName: preserve && currency !== "AUD" ? draft.bankName : "" };
+}
 
 function takeAnnotationSources(entry: SalaryAnnotation, keys: Set<unknown>) {
   const { binding, sourceKey } = entry;
@@ -57,6 +68,14 @@ export const issueLabels = {
   tier: "薪资分层", bank: "收款资料", fx: "汇率", name: "教师姓名",
 };
 
+type SalaryAmount = Pick<BaseRow, "currency" | "source" | "rateRange"> & { amount: number; paymentReviewOnly?: boolean };
+
+export function payrollSubtotal(rows: SalaryAmount[], currency: Currency) {
+  const priced = rows.filter((row) => row.currency === currency && !row.paymentReviewOnly
+    && (row.source !== "jiaowubao-completed-lessons" || !!row.rateRange?.[0]));
+  return priced.length ? priced.reduce((sum, row) => sum + row.amount, 0) : undefined;
+}
+
 export function validSheetRate(rate: string) {
   return /^\d{1,9}(?:\.\d{1,2})?$/u.test(rate.trim()) && Number(rate) > 0;
 }
@@ -65,8 +84,7 @@ function settlementIssues(draft: SheetDraft, fx: SalaryRates) {
   const issues: string[] = [];
   const { currency } = draft;
   if (!currency) return issues;
-  if (!clean(draft.bankAccount) || (currency === "AUD" && !clean(draft.bankBsb))
-    || (currency === "CNY" && !clean(draft.bankName))) issues.push("bank");
+  if (!completeBank({ ...draft, currency })) issues.push("bank");
   if (currency !== "CNY" && !fx[currency]) issues.push("fx");
   return issues;
 }
@@ -76,8 +94,8 @@ function draftIssues(draft: SheetDraft, grade: string) {
   if (!clean(draft.teacherName)) issues.push("name");
   if (!draft.currency) issues.push("currency");
   if (!validSheetRate(draft.rate)) issues.push("rate");
-  if (!clean(grade)) issues.push("grade");
-  if (!clean(draft.tier)) issues.push("tier");
+  if (!salaryValueSupplied(grade)) issues.push("grade");
+  if (!salaryValueSupplied(draft.tier)) issues.push("tier");
   return issues;
 }
 
@@ -114,29 +132,72 @@ function reviewBranch<T extends BaseRow>(edit: SheetEdit<T>, version: SheetVersi
   return currentBranchReview(prior, edit.original) && prior.branch === review.branch ? prior : review;
 }
 
+export function salaryValueSupplied(value: unknown) {
+  return typeof value === "string" && !!clean(value) && !/^(?:待补|待核实|未填写|无|[-—~/]+)$/u.test(value.trim());
+}
+
+export function completeBank(row: Pick<BaseRow, "currency" | "bankAccount" | "bankBsb" | "bankName">) {
+  if (typeof row.bankAccount !== "string" || !/^[0-9][0-9 -]*$/u.test(row.bankAccount.trim()) || !/[1-9]/u.test(row.bankAccount)) return false;
+  return row.currency === "AUD"
+    ? typeof row.bankBsb === "string" && /^\d{3}[- ]?\d{3}$/u.test(row.bankBsb.trim()) && /[1-9]/u.test(row.bankBsb)
+    : salaryValueSupplied(row.bankName);
+}
+
+function completeGrades(row: Partial<BaseRow>) {
+  const zeros = new Set(row.zeroHourSourceKeys);
+  const required = row.lines?.filter((line) => !line.sourceKey || !zeros.has(line.sourceKey));
+  const graded = new Set(row.annotations?.filter((a) => salaryValueSupplied(a.grade)).flatMap((a) => a.binding?.sourceKeys ?? [a.sourceKey]));
+  return !!required?.length && required.every((line) => line.sourceKey && graded.has(line.sourceKey));
+}
+
+export function salaryBlockReason(row: Partial<BaseRow>) {
+  if (row.source === "jiaowubao-completed-lessons" && (row.sourceHours ?? 0) <= 0) return "教师实际课时须大于零。";
+  if (!salaryValueSupplied(row.teacherName)) return "请先填写教师姓名。";
+  if (!row.currency) return "请选择结算地区。";
+  if (!validSheetRate(String(row.rateRange?.[0]))) return "请先确认时薪。";
+  if (!completeBank(row)) return "请先补齐收款资料。";
+  if (!salaryValueSupplied(row.section) || ["教务宝已消课", "教师薪资"].includes(row.section!)) return "请先确认薪资分层。";
+  if (!completeGrades(row)) return "请先补齐学生年级。";
+  return null;
+}
+
+function enteredRates(original: BaseRow, draft: SheetDraft) {
+  const detailRates = draft.detailRates.map((item) => ({ ...item, rate: Number(item.rate) }));
+  if (draft.detailRates.some((item) => !validSheetRate(item.rate)) || !validDetailRates(detailRates, original.lines ?? [])) {
+    throw new Error("请核对明细时薪及对应学生。");
+  }
+  if (detailRates.length && original.hourAdjustment) throw new Error("有明细时薪时，请先核对并撤销整月课时调整。");
+  return detailRates;
+}
+
+function requireDraftFields(draft: SheetDraft) {
+  if (!clean(draft.teacherName)) throw new Error("请填写教师姓名。");
+  if (draft.rate && !validSheetRate(draft.rate)) throw new Error("请填写正数时薪，最多两位小数。");
+}
+
 function checkedTerms<T extends BaseRow>(edit: SheetEdit<T>) {
   const { original, draft } = edit;
   const { currency } = draft;
-  if (!clean(draft.teacherName)) throw new Error("请填写教师姓名。");
-  if (!currency) throw new Error("请选择结算地区。");
-  if (!validSheetRate(draft.rate)) throw new Error("请填写正数时薪，最多两位小数。");
+  requireDraftFields(draft);
   const rate = Number(draft.rate);
-  const settlement = payrollSettlement(original.sourceHours ?? -1, rate, original.hourAdjustment);
+  const detailRates = enteredRates(original, draft);
+  const settlement = payrollSettlement(original.sourceHours ?? -1, currency ? rate : 0, original.hourAdjustment, detailRates);
   if (!settlement || !validSalaryAnnotations(draft.annotations, original.lines ?? [])) throw new Error("请重新核对学生和课时。");
-  return { currency, rate, settlement };
+  return { currency: currency || undefined, rate, settlement, detailRates: detailRates.length ? detailRates : undefined };
 }
 
 function updatedSalary<T extends BaseRow>(edit: SheetEdit<T>, version: SheetVersion) {
   const { original, draft } = edit;
-  const { currency, rate, settlement } = checkedTerms(edit);
+  const { currency, rate, settlement, detailRates } = checkedTerms(edit);
   const branchReview = reviewBranch(edit, version);
   const updated: T & { branchReview?: PayrollBranchReview; amount: number; bankBsb?: string } = {
-    ...original, teacherName: draft.teacherName.trim(), currency, rateRange: [rate], annotations: draft.annotations,
+    ...original, teacherName: draft.teacherName.trim(), currency, detailRates, rateRange: rate ? [rate] : [], annotations: draft.annotations,
     section: clean(draft.tier) || "教务宝已消课", bankAccount: clean(draft.bankAccount), bankName: clean(draft.bankName),
-    bankBsb: currency === "AUD" ? clean(draft.bankBsb) : undefined, paymentNote: draft.paymentNote.trim(),
+    bankBsb: !currency || currency === "AUD" ? clean(draft.bankBsb) : undefined, paymentNote: draft.paymentNote.trim(),
     amount: settlement.amount, teacherTotalAmount: settlement.amount, lineAmount: undefined, branchReview,
-    status: edit.branchRequired && !branchReview ? "需核对" : "可审核", lockedBy: undefined, lockedAt: undefined,
+    status: "需核对", lockedBy: undefined, lockedAt: undefined,
   };
+  if (!edit.excluded && (!edit.branchRequired || branchReview) && !salaryBlockReason(updated)) updated.status = "可审核";
   return updated;
 }
 
@@ -151,14 +212,17 @@ export function commitSheetEdits<T extends BaseRow>(current: T[], edits: SheetEd
   const touched = new Set<string>();
   for (const edit of edits) {
     const { original, sourceIndex } = edit;
-    const previous = sourceIndex === null ? original : rows[sourceIndex];
+    const saved = sourceIndex === null ? original : rows[sourceIndex];
+    const previous = saved && pinPayrollWrite(saved, { month: version.month, revision: version.sourceRevision,
+      projectionRevision: version.sourceProjectionRevision, teacherRevisions: version.teacherRevisions });
     const duplicate = rows.some((item, i) => i !== sourceIndex && (item.id === original.id
       || item.teacherId === original.teacherId && item.month === version.month));
     if (!previous || previous.id !== original.id || previous.teacherId !== original.teacherId
       || !sameSource(previous, version) || duplicate || touched.has(previous.teacherId)) throw new Error("薪资或来源已变化，请重新核对。");
     touched.add(previous.teacherId);
     try {
-      const updated = updatedSalary({ ...edit, original: previous }, version);
+      const basis = { ...previous, zeroHourSourceKeys: original.zeroHourSourceKeys };
+      const updated = updatedSalary({ ...edit, original: basis }, version);
       rows[sourceIndex ?? rows.length] = updated;
     } catch (error) {
       throw new Error(`${original.teacherName} · ${error instanceof Error ? error.message : "请检查填写内容"}`);

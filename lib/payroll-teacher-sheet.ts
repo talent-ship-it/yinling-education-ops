@@ -1,4 +1,5 @@
 import type { SalaryTeacher } from "./payroll-complete-template";
+import { detailPrice } from "./payroll-settlement";
 import type { SalaryRates } from "./payroll-export";
 import { completeHourSum } from "./payroll-complete-hours";
 import { format as f, templateWidths } from "./payroll-sheet-format";
@@ -58,9 +59,10 @@ function detailRow(pay: Pay, item: Student, n: number, color: number, adjustment
   const domestic = pay.currency === "CNY";
   row[2] = cell(pay.branchReview ? item.name.replaceAll("（关联待核对）", "") : item.name, domestic ? color : f.foreignName);
   row[3] = cell(item.hours, domestic ? f.hours : f.foreignHours);
-  row[4] = cell(pay.hourlyRate, domestic ? f.money : f.foreignMoney);
+  const rate = detailPrice(pay, item.sourceKey);
+  row[4] = cell(rate, domestic ? f.money : f.foreignMoney);
   row[5] = formula(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>0),ROUND(D${n}*E${n},6),"${missing}")`,
-    Number((item.hours * pay.hourlyRate).toFixed(6)), domestic ? f.money : f.foreignMoney);
+    Number((item.hours * rate).toFixed(6)), domestic ? f.money : f.foreignMoney);
   row[8] = memoCell(pay, item, adjustment);
   return row;
 }

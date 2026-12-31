@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { commitSheetEdits, initialSheetDraft, sheetIssues, conversionRates, sheetSelection, validSalaryAnnotations } from "../lib/payroll-sheet-editor";
+import { commitSheetEdits, regionChange, payrollSubtotal, initialSheetDraft, sheetIssues, conversionRates, sheetSelection, validSalaryAnnotations } from "../lib/payroll-sheet-editor";
 
 const row = { teacherId: "t1", teacherName: "Teacher One", month: "2026-12", id: "row", source: "jiaowubao-completed-lessons",
   sourceHours: 1.5, sourceRevision: "one", sourceProjectionRevision: "two", status: "需核对", rateRange: [] as number[],
@@ -10,6 +10,49 @@ const draft = { ...original, rate: "25.55", currency: "AUD" as const, bankAccoun
   annotations: [{ sourceKey: "key", grade: "Y10", note: "check" }], tier: "senior" };
 const edit = { original: row, sourceIndex: null, draft, branchRequired: true, excluded: 0 };
 const version = { month: row.month, sourceRevision: "one", sourceProjectionRevision: "two", operator: "Approver" };
+
+test("partial draft saves accept grade or bank alone and never make an incomplete teacher eligible", () => {
+  for (const fields of [{ annotations: draft.annotations }, { bankAccount: "00123" }, { bankBsb: "002100" }, { rate: "30" }]) {
+    const [saved] = commitSheetEdits([], [{ ...edit, draft: { ...original, ...fields } }], version);
+    assert.equal(saved.status, "需核对");
+    assert.equal(saved.currency, undefined);
+    assert.equal(saved.amount, 0);
+    assert.deepEqual(initialSheetDraft(saved), { ...original, ...fields });
+  }
+  for (const missing of [{ tier: "教师薪资" }, { bankBsb: "" }, { annotations: [] }, { bankAccount: "缺少数据" }]) {
+    const [saved] = commitSheetEdits([], [{ ...edit, draft: { ...draft, ...missing } }], version);
+    assert.equal(saved.status, "需核对");
+  }
+});
+
+test("explicit detail rates apply to teacher hours once, with unknown or ambiguous adjustments rejected", () => {
+  const detailRates = [{ sourceKey: "key", hours: 0.5, rate: "35.56" }];
+  const request = { ...edit, draft: { ...draft, detailRates } };
+  const [saved] = commitSheetEdits([], [request], version);
+  assert.equal(saved.amount, 43.33);
+  assert.deepEqual(initialSheetDraft(saved).detailRates, detailRates);
+  assert.deepEqual(saved.lines, row.lines);
+  for (const invalid of [{ sourceKey: "unknown" }, { hours: 2 }, { rate: "0" }, { rate: "1.456" }]) {
+    const input = { ...draft, detailRates: [{ ...detailRates[0], ...invalid }] };
+    assert.throws(() => commitSheetEdits([], [{ ...edit, draft: input }], version));
+  }
+  const adjusted = { ...row, hourAdjustment: { hours: 0.5, reason: "changed" } };
+  assert.throws(() => commitSheetEdits([], [{ ...request, original: adjusted }], version));
+});
+
+test("applying a region after partial save keeps compatible fields, switching currencies clears them", () => {
+  const partial = { ...original, bankAccount: "0012", bankBsb: "003-011", bankName: "Bank" };
+  assert.deepEqual(regionChange(partial, "AUD"), { currency: "AUD", bankAccount: "0012", bankBsb: "003-011", bankName: "" });
+  assert.deepEqual(regionChange(draft, "NZD"), { currency: "NZD", bankAccount: "", bankBsb: "", bankName: "" });
+});
+
+test("money totals omit unknown and stale prices, preserving a confirmed zero", () => {
+  const ready = { currency: "AUD" as const, source: row.source, rateRange: [10], amount: 0 };
+  assert.equal(payrollSubtotal([row, { ...ready, rateRange: [] }], "AUD"), undefined);
+  assert.equal(payrollSubtotal([ready], "AUD"), 0);
+  assert.equal(payrollSubtotal([{ ...ready, amount: 30, paymentReviewOnly: true }, { ...ready, amount: 31 }], "AUD"), 31);
+  assert.equal(payrollSubtotal([ready], "CNY"), undefined);
+});
 
 test("worksheet edits preserve evidence, require separate approval and reject a stale index or version", () => {
   const [updated] = commitSheetEdits([], [edit], version);
@@ -62,4 +105,21 @@ test("keep the edited learner in a filtered list until the editor releases it", 
   const editing = { teacher: "t1", keys: new Set(["l1", "l2"]) };
   assert.deepEqual(sheetSelection(rows, "", "grade", editing), rows.slice(0, 2));
   assert.deepEqual(sheetSelection(rows, "", "grade"), [rows[1]]);
+});
+
+test("sheet advances the global write pin only for a verified teacher and preserves branch review", () => {
+  const sourceTeacherRevision = `sha256:${"d".repeat(64)}`;
+  const saved = { ...row, sourceTeacherRevision, hourAdjustment: { hours: 1, reason: "Reason" },
+    branchReview: { teacherId: row.teacherId, month: row.month, sourceRevision: "one", sourceProjectionRevision: "two",
+      branch: draft.branch, reviewedAt: "2026-11-02T00:00:00.000Z", reviewedBy: "First" } };
+  const change = { ...edit, original: saved, sourceIndex: 0 };
+  const fresh = { ...version, sourceProjectionRevision: "three", teacherRevisions: new Map([[row.teacherId, sourceTeacherRevision]]) };
+  const [result] = commitSheetEdits([saved], [change], fresh);
+  assert.equal(result.sourceProjectionRevision, "three");
+  assert.deepEqual(result.branchReview, { ...saved.branchReview, sourceProjectionRevision: "three" });
+  assert.deepEqual(result.hourAdjustment, saved.hourAdjustment);
+  assert.throws(() => commitSheetEdits([saved], [change], { ...fresh, teacherRevisions: new Map() }));
+  assert.throws(() => commitSheetEdits([saved], [change], { ...fresh, sourceRevision: "new" }));
+  assert.throws(() => commitSheetEdits([row], [change], fresh));
+  assert.throws(() => commitSheetEdits([saved], [change], { ...fresh, teacherRevisions: new Map([[row.teacherId, "bad"]]) }));
 });

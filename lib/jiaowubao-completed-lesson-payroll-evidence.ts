@@ -1,3 +1,5 @@
+import { currentBranchReview, type PayrollBranchReview } from "./payroll-branch-review";
+
 /**
  * Display-only merger for a saved payroll row and the newest immutable
  * 教务宝 `over=1` evidence.  Rates, payment details, amounts and approval
@@ -23,12 +25,14 @@ export type JiaowubaoPayrollExportSource<Line> = Readonly<{
 
 export const JIAOWUBAO_PAYROLL_SOURCE_VERSION_REVIEW_REASON = "教务宝来源或姓名映射版本已更新，需重新核对费率与金额";
 
-/** A saved payment decision is valid only for the exact source + mapping pair it reviewed. */
+/** Legacy rows still require exact global mapping equality. */
 export function jiaowubaoPayrollSourceVersionIsCurrent(input: Readonly<{
   persistedSourceRevision: string | null | undefined;
   persistedProjectionRevision: string | null | undefined;
   currentSourceRevision: string | null | undefined;
   currentProjectionRevision: string | null | undefined;
+  persistedTeacherRevision?: string | null;
+  currentTeacherRevision?: string | null;
 }>) {
   return Boolean(
     input.persistedSourceRevision
@@ -36,8 +40,49 @@ export function jiaowubaoPayrollSourceVersionIsCurrent(input: Readonly<{
     && input.currentSourceRevision
     && input.currentProjectionRevision
     && input.persistedSourceRevision === input.currentSourceRevision
-    && input.persistedProjectionRevision === input.currentProjectionRevision,
+    && (input.persistedTeacherRevision === undefined
+      ? input.persistedProjectionRevision === input.currentProjectionRevision
+      : /^sha256:[a-f0-9]{64}$/u.test(input.persistedTeacherRevision ?? "")
+        && input.persistedTeacherRevision === input.currentTeacherRevision),
   );
+}
+
+
+// Applies only alongside server re-projection. Never accept two missing proofs as equal.
+export function sameTeacherEvidence(previous: Record<string, unknown>, next: Record<string, unknown>) {
+  return previous.source === "jiaowubao-completed-lessons" && previous.source === next.source
+    && previous.teacherId === next.teacherId && previous.month === next.month
+    && typeof previous.sourceRevision === "string" && previous.sourceRevision === next.sourceRevision
+    && typeof previous.sourceTeacherRevision === "string" && /^sha256:[a-f0-9]{64}$/u.test(previous.sourceTeacherRevision)
+    && previous.sourceTeacherRevision === next.sourceTeacherRevision;
+}
+
+type TeacherRow = {
+  source?: string; teacherId: string; month?: string; sourceRevision?: string;
+  sourceProjectionRevision?: string; sourceTeacherRevision?: string; branchReview?: PayrollBranchReview;
+};
+type VersionFeed = {
+  month: string; revision: string | null; projectionRevision: string | null;
+  teacherRevisions?: ReadonlyMap<string, string>;
+};
+
+export function payrollRowIsCurrent(row: TeacherRow, feed: VersionFeed) {
+  return row.month === feed.month && jiaowubaoPayrollSourceVersionIsCurrent({
+    persistedSourceRevision: row.sourceRevision, persistedProjectionRevision: row.sourceProjectionRevision,
+    persistedTeacherRevision: row.sourceTeacherRevision, currentTeacherRevision: feed.teacherRevisions?.get(row.teacherId),
+    currentSourceRevision: feed.revision, currentProjectionRevision: feed.projectionRevision,
+  });
+}
+
+/** SQL still requires the latest global projection pin on every changed row. */
+export function pinPayrollWrite<T extends TeacherRow>(row: T, feed: VersionFeed): T {
+  if (row.source !== "jiaowubao-completed-lessons") return row;
+  if (feed.teacherRevisions && !feed.teacherRevisions.has(row.teacherId)) throw new Error("缺少教师来源，请重新核对。");
+  if (!feed.projectionRevision || !payrollRowIsCurrent(row, feed)) throw new Error("薪资或来源已变化，请重新核对。");
+  if (row.branchReview !== undefined && !currentBranchReview(row.branchReview, row)) throw new Error("请重新核实分校。");
+  const sourceProjectionRevision = feed.projectionRevision;
+  return { ...row, sourceProjectionRevision, sourceTeacherRevision: feed.teacherRevisions?.get(row.teacherId),
+    ...(row.branchReview && { branchReview: { ...row.branchReview, sourceProjectionRevision } }) };
 }
 
 type PayrollLockSnapshot = Readonly<{

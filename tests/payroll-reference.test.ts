@@ -16,6 +16,18 @@ const period = "2027-01";
 const master = { id: "aa", name: "Student A", importSource: "master", masterSourceKey: "key", year: "Year 10" };
 const data = (lines: XlsxRow[]) => referenceRows(period, [...head, ...lines]);
 
+test("bank suggestions require one complete same-ID locked prior record and empty matching destination", () => {
+  const saved = { teacherId: "tt", teacherName: "H Tea", month: "2026-12", currency: "AUD" as const, status: "已锁定", lockedBy: "a", lockedAt: "2027-01-01",
+    source: "jiaowubao-completed-lessons", bankBsb: "001-234", bankAccount: "00112233" };
+  const get = (...items: (typeof saved)[]) => sheetReferences(period, [target], items, [master]).get(target.id)?.bank;
+  assert.deepEqual(get(saved), { bankBsb: saved.bankBsb, bankAccount: saved.bankAccount });
+  assert.equal(get(saved, saved), undefined);
+  for (const fields of [{ teacherId: "other" }, { teacherName: "Other" }, { month: "2026-11" }, { bankBsb: "~" }, { bankAccount: "待核对" },
+    { source: "manual" }, { status: "需核对" }, { lockedBy: "" }, { bankAccount: "=1+1" }, { bankBsb: "12" }]) {
+    assert.equal(get({ ...saved, ...fields }), undefined);
+  }
+});
+
 test("teacher and student references are scoped to one prior month, never old grades or bank cells", () => {
   const basis = data([old]);
   const info = sheetReferences(period, [target], [], [master], basis, new Map([["student a", "Year 10"]])).get(target.id)!;

@@ -1,17 +1,18 @@
 import type { XlsxRow } from "./xlsx-reader";
-import { validSheetRate } from "./payroll-sheet-editor";
+import { completeBank, validSheetRate } from "./payroll-sheet-editor";
 import type { SalaryPreview } from "./payroll-export";
 
 type Region = NonNullable<SalaryPreview["currency"]>;
 type Learner = { name: string; sourceKey?: string; studentId?: string | null; identity?: string;
   trial: boolean; excluded: boolean; ambiguous: boolean };
 type Target = { id: string; name: string; teacherId?: string; detail: Learner[] };
-type History = { teacherId: string; month?: string; currency?: Region; status: string; lockedBy?: string;
-  lockedAt?: string; section?: string; rateRange?: number[]; lines?: { studentId?: string | null; isTrial?: boolean }[] };
+type History = { teacherName?: string; source?: string; bankBsb?: string; bankName?: string; bankAccount?: string;
+  teacherId: string; month?: string; currency?: Region; status: string; lockedBy?: string;
+  detailRates?: readonly unknown[]; lockedAt?: string; section?: string; rateRange?: number[]; lines?: { studentId?: string | null; isTrial?: boolean }[] };
 export type MasterStudent = { id: string; name: string; importSource?: string; importArchived?: boolean; jwbMatchStatus?: string };
 type Prior = { currency: Region; tier?: string; pairs: Map<string, number | null> };
 export type SalaryBasis = Map<string, Prior | null>;
-export type Suggestions = { currency?: Region; tier?: string; rate?: number; rates: Map<string, number>; grades: Map<string, string> };
+export type Suggestions = { bank?: ReturnType<typeof priorPayment>; currency?: Region; tier?: string; rate?: number; rates: Map<string, number>; grades: Map<string, string> };
 
 const key = (name: string) => name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 const learnerKey = (name: string) => key(name.replace(/（关联待核对）$/u, ""));
@@ -38,6 +39,32 @@ export function gradeResponse(month: string, pupils: ReturnType<typeof gradeQuer
   });
   for (const name of blocked) result.delete(name);
   return result;
+}
+
+// Manual review text stays outside grades, salary suggestions and saved annotations.
+export function gradeReviewLabels(pupils: ReturnType<typeof gradeQueries>, reviews: unknown) {
+  const labels = new Map<string, string>();
+  if (!Array.isArray(reviews) || reviews.length !== pupils.length) return labels;
+  const seen = new Set<string>();
+  pupils.forEach((pupil, i) => {
+    const name = key(pupil.name);
+    if (seen.has(name)) { labels.delete(name); return; }
+    seen.add(name);
+    const entries = reviews[i];
+    if (!Array.isArray(entries) || !entries.length || entries.length > 3) return;
+    const lines = entries.map((entry) => {
+      if (!Number.isSafeInteger(entry?.row) || entry.row < 2 || entry.row > 20_000
+        || !["中", "低"].includes(entry.confidence) || typeof entry.reason !== "string"
+        || !/^[\p{Script=Han}，]{1,20}$/u.test(entry.reason)) return "";
+      return `第${entry.row}行 · ${entry.reason}（把握${entry.confidence}）`;
+    });
+    if (lines.every(Boolean)) labels.set(name, lines.join("；"));
+  });
+  return labels;
+}
+
+export function gradeReviewFor(name: string, reviews?: ReadonlyMap<string, string>) {
+  return reviews?.get(learnerKey(name));
 }
 
 function previous(month: string) {
@@ -137,6 +164,12 @@ function uniqueBy<T>(items: readonly T[], getKey: (item: T) => string) {
 function priorLocked(saved?: History | null) {
   return saved?.status === "已锁定" && saved.lockedBy && saved.lockedAt && saved.currency ? saved : undefined;
 }
+function priorPayment(row: History | undefined, name: string) {
+  if (row?.source !== "jiaowubao-completed-lessons" || !row.teacherName || key(row.teacherName) !== key(name)
+    || !row.bankAccount || !completeBank(row)) return;
+  const bankAccount = row.bankAccount;
+  return row.currency === "AUD" ? { bankAccount, bankBsb: row.bankBsb } : { bankAccount, bankName: row.bankName };
+}
 function conflicting(locked?: History, file?: Prior) {
   return Boolean(locked && file && locked.currency !== file.currency);
 }
@@ -148,15 +181,24 @@ function teacherTerms(saved: History | null | undefined, file: Prior | null | un
 function previousTier(locked?: History, file?: Prior) {
   return clean(locked?.section, 80) ?? file?.tier;
 }
+function comparableRate(locked: History, amount?: number) {
+  const rates = locked.detailRates?.length ? undefined : locked.rateRange;
+  if (rates?.length !== 1 || !validSheetRate(String(rates[0])) || (amount && amount !== rates[0])) return;
+  return rates;
+}
+
 function rateFor(row: Learner, terms: ReturnType<typeof teacherTerms>) {
   const { file, locked } = terms;
   const amount = file?.pairs.get(learnerKey(row.name));
   if (amount === null) return;
   if (!locked) return amount;
-  const rates = locked.rateRange;
-  if (rates?.length !== 1 || !validSheetRate(String(rates[0])) || (amount && amount !== rates[0])) return;
-  if (locked.lines?.some((l) => Boolean(row.studentId) && l.studentId === row.studentId && l.isTrial === false)) return rates[0];
+  const rates = comparableRate(locked, amount);
+  if (!rates) return;
+  if (previousLearner(locked, row)) return rates[0];
   return amount;
+}
+function previousLearner(locked: History, row: Learner) {
+  return locked.lines?.some((l) => Boolean(row.studentId) && l.studentId === row.studentId && l.isTrial === false);
 }
 function ambiguousNames(groups: Target[], students: MasterStudent[]) {
   const names = new Map<string, string>();
@@ -201,7 +243,7 @@ function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, roster: 
     if (rate && currency) rates.set(item.sourceKey, rate);
   }
   const rate = uniformRate(rates, active.length, terms.file);
-  return { currency, tier, grades, rates, rate };
+  return { currency, tier, grades, rates, rate, bank: priorPayment(terms.locked, group.name) };
 }
 
 /** Never mark a suggestion as reviewed, transfer a grade across months, or extrapolate a rate to new learners. */
