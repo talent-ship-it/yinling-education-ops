@@ -101,6 +101,31 @@ test("a teacher can lock a mixed month without grading a hidden zero-hour group"
   assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...locked, annotations: [{ ...draft.annotations[0], grade: "缺少数据" }] }, source));
 });
 
+test("only a roster test account may save and lock a zero rate, without grades", () => {
+  const roster = (name) => [stateRows[0], { ...stateRows[1], payload: [{ ...stateRows[1].payload[0], name }] }];
+  const title = "测试账号One";
+  const source = projection({ teacher_title: title }, { teacher_title: title }, roster(title));
+  const row = { ...summaryRow(source), month: "2026-09", teacherName: title, rateRange: [0], annotations: [] };
+  const ordinary = projection();
+  const renamed = (item) => ({ ...item, teacher_title: title });
+  const mixed = projectJiaowubaoCompletedLessonRecords({
+    stateRows: [{ ...stateRows[0], payload: [...stateRows[0].payload, { id: "S2", name: "Student Two", jwbSourceRow: "702" }] }, roster(title)[1]],
+    records: [lesson, { ...lesson, cal_id: 901, mem_id: 702, mem_title: "Student Two" }]
+      .map((item) => projectJiaowubaoCompletedLessonRecord(renamed(item), period)),
+    scheduleRecords: [schedule, { ...schedule, cal_id: 901, teacher_hour: 0 }]
+      .map((item) => projectJiaowubaoCompletedScheduleRecord(renamed(item), period)),
+  });
+  const zeroHour = mixed.items.find((item) => item.calendarId === "901").sourceKey;
+  const noGrades = { ...summaryRow(mixed), month: "2026-09", teacherName: title, rateRange: [0], zeroHourSourceKeys: [zeroHour],
+    lines: mixed.items.flatMap((item) => summaryRow({ ...mixed, items: [item] }).lines) };
+  for (const status of ["需核对", "可审核", "已锁定"]) {
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...noGrades, status }, mixed));
+    assert.doesNotThrow(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status }, source));
+    assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, ...summaryRow(ordinary), status }, ordinary), /source_unverified/);
+  }
+  assert.throws(() => assertJiaowubaoPayrollProjectedSummary({ ...row, status: "已锁定", rateRange: [30] }, source), /source_unverified/);
+});
+
 test("detail rates and grades require the complete projected teacher group, not a pupil's hours", () => {
   const source = projection({ hours: 2 });
   const row = { ...summaryRow(source), month: "2026-09", status: "可审核" };

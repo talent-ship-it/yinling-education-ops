@@ -35,6 +35,7 @@ function sampleWorkbook(): PayrollWorkbookExport {
       payrollHours: 3,
       sourceHours: 3,
       sourceLessonCount: 2,
+      hourlyRate: 52.5,
       amount: 157.5,
       bankName: "Example Bank",
       bankAccount: "1234",
@@ -773,6 +774,43 @@ test("rejects any student fact changed after the current JWB evidence was loaded
       rows: [{ ...row, lines: [changedLine, ...row.lines.slice(1)] }, sample.rows[1]!],
     }), /学生明细与当前教务宝消课事实不一致/);
   }
+});
+
+test("the default workbook refuses payable hours without a price", () => {
+  const sample: PayrollWorkbookExport = JSON.parse(JSON.stringify(sampleWorkbook())
+    .replaceAll("lesson:~:", "lesson:branch-1:").replace('"branchId":"~"', '"branchId":"branch-1"'));
+  const row = { ...sample.rows[0]!, paymentMode: "payable" as const, currency: "AUD" as const, payrollHours: 1, hourlyRate: undefined, amount: 0 };
+  const build = (changes: object) => buildPayrollXlsx({ ...sample, evidence: undefined, exportMode: undefined, rows: [{ ...row, ...changes }] });
+  assert.throws(() => build({}), /未定价课时/);
+  assert.throws(() => build({ payrollHours: 0, sourceHours: 1, hourAdjustment: { hours: -1, reason: "核减" } }), /未定价课时/);
+  assert.throws(() => build({ hourlyRate: 0, teacherName: "测试账号One" }), /未定价课时/, "the display name cannot make hours free");
+  assert.ok(build({ payrollHours: 0.25, sourceHours: 0.25, hourlyRate: 0.01 }).length);
+  const paid = { ...row.lines[0]!, evidenceOnly: false, hours: 1, rate: 30, subtotal: 30 };
+  assert.ok(build({ sourceHours: 1, amount: 30, lines: [paid] }).length);
+  const reversal = { ...paid, hours: -1, subtotal: -30 };
+  assert.ok(build({ source: "lesson-occurrence-ledger", amount: 30, lines: [paid, paid, reversal] }).length);
+  for (const changes of [{ payrollHours: 1, amount: 60, lines: [paid, paid] }, { payrollHours: -1, amount: -60, lines: [reversal, reversal] }]) {
+    assert.throws(() => build({ source: "lesson-occurrence-ledger", ...changes }), /未定价课时/);
+  }
+  for (const changes of [{ payrollHours: 2, sourceHours: 2, amount: 30, lines: [paid] }, { amount: 42, lines: [] },
+    { hourlyRate: 0, amount: 42, lines: [] }, { amount: -30, lines: [{ ...paid, rate: -30, subtotal: -30 }] },
+    { payrollHours: 2, sourceHours: 2, amount: 60, lines: [{ ...paid, rate: 90, subtotal: 90 }, { ...paid, hours: -3, rate: 10, subtotal: -30 }] },
+    { payrollHours: -2, amount: -30, lines: [{ ...paid, hours: -1, subtotal: -30 }] }, { payrollHours: -1, sourceHours: undefined, lines: [] },
+    ...[0, -10].map((rate) => ({ hourlyRate: 30, amount: rate, lines: [], detailRates: [{ sourceKey: "k1", hours: 1, rate }] }))]) {
+    assert.throws(() => build(changes), /未定价课时/);
+  }
+  const rename = <T extends { teachers: readonly { teacherId: string | null }[] }>(item: T) => ({ ...item,
+    teachers: item.teachers.map((teacher) => teacher.teacherId === row.teacherId ? { ...teacher, teacherName: "测试账号One" } : teacher) });
+  const evidence = { ...sample.evidence!, lessons: sample.evidence!.lessons.map(rename), schedules: sample.evidence!.schedules.map(rename) };
+  const unpaid = { ...sample, exportMode: undefined, evidence, rows: [{ ...row, payrollHours: 3, hourlyRate: 0 }, sample.rows[1]!] };
+  assert.ok(buildPayrollXlsx(unpaid).length);
+  assert.throws(() => buildPayrollXlsx({ ...unpaid, evidence: sample.evidence }), /未定价课时/);
+  for (const mixed of [{ lessons: sample.evidence!.lessons }, { schedules: sample.evidence!.schedules }]) {
+    assert.throws(() => buildPayrollXlsx({ ...unpaid, evidence: { ...evidence, ...mixed } }), /未定价课时/, "every roster name must agree");
+  }
+  const borrowed = { ...sample.evidence!, schedules: sample.evidence!.schedules.map((schedule) => ({ ...schedule,
+    teachers: [...schedule.teachers, { ...schedule.teachers[0]!, teacherId: "test-2", teacherName: "测试账号Two" }] })) };
+  assert.throws(() => buildPayrollXlsx({ ...unpaid, evidence: borrowed, rows: [{ ...unpaid.rows[0]!, teacherId: "test-2" }, sample.rows[1]!] }), /未定价课时/);
 });
 
 test("stored OOXML ZIP writer rejects unsafe, duplicate and aggregate-oversized parts", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { commitSheetEdits, regionChange, payrollSubtotal, initialSheetDraft, sheetIssues, conversionRates, sheetSelection, validSalaryAnnotations } from "../lib/payroll-sheet-editor";
+import { commitSheetEdits, regionChange, rosterTestAccount, savedRateRange, payrollSubtotal, initialSheetDraft, sheetIssues, conversionRates, sheetSelection, validSalaryAnnotations, salaryBlockReason } from "../lib/payroll-sheet-editor";
 
 const row = { teacherId: "t1", teacherName: "Teacher One", month: "2026-12", id: "row", source: "jiaowubao-completed-lessons",
   sourceHours: 1.5, sourceRevision: "one", sourceProjectionRevision: "two", status: "需核对", rateRange: [] as number[],
@@ -52,6 +52,37 @@ test("money totals omit unknown and stale prices, preserving a confirmed zero", 
   assert.equal(payrollSubtotal([ready], "AUD"), 0);
   assert.equal(payrollSubtotal([{ ...ready, amount: 30, paymentReviewOnly: true }, { ...ready, amount: 31 }], "AUD"), 31);
   assert.equal(payrollSubtotal([ready], "CNY"), undefined);
+});
+
+test("a test account settles at a confirmed zero rate, while every other teacher needs a positive rate", () => {
+  const account = { ...row, teacherName: "测试账号One（校长）" };
+  const unset = initialSheetDraft(account, true);
+  const zero = { ...unset, rate: "0", currency: "AUD" as const, branch: "School 1", verified: true };
+  const save = (fields: object) => commitSheetEdits([], [{ ...edit, original: account, draft: { ...zero, ...fields } }], version)[0];
+  const flags = { source: false, branch: true, excluded: 0, grade: "", fx: { AUD: 4.7 } };
+  const saved = save({});
+  assert.deepEqual(saved.rateRange, [0]);
+  assert.equal(saved.amount, 0);
+  assert.equal(saved.status, "可审核");
+  assert.equal(initialSheetDraft(saved, true).rate, "0");
+  assert.equal(initialSheetDraft(saved).rate, "");
+  assert.equal(payrollSubtotal([saved], "AUD"), 0);
+  assert.deepEqual(sheetIssues(zero, flags), []);
+  assert.equal(unset.rate, "");
+  assert.ok(sheetIssues({ ...zero, rate: "" }, flags).includes("rate"));
+  assert.equal(salaryBlockReason({ ...saved, rateRange: [] }), "请先确认时薪。");
+  assert.equal(save({ teacherName: "Teacher Alias" }).status, "可审核", "the roster decides, not the display name");
+  assert.throws(() => save({ testAccount: false }), /时薪/);
+  assert.ok(sheetIssues({ ...zero, testAccount: false }, flags).includes("rate"));
+  const link = (teacherName: string | null, teacherId = "t") => ({ teachers: [{ teacherId, teacherName }] });
+  const named = link("测试账号One");
+  assert.equal(rosterTestAccount("t", [named], [named, link("Other", "u")]), true);
+  for (const other of [link("Tutor"), link("Teacher 测试账号"), link(null)]) {
+    assert.equal(rosterTestAccount("t", [], [named, other]), false);
+    assert.equal(rosterTestAccount("t", [], [other, named]), false);
+  }
+  assert.equal(rosterTestAccount("missing", [named], []), false);
+  assert.throws(() => save({ detailRates: [{ sourceKey: "key", hours: 0.5, rate: "35" }] }), /时薪/);
 });
 
 test("worksheet edits preserve evidence, require separate approval and reject a stale index or version", () => {
@@ -122,4 +153,12 @@ test("sheet advances the global write pin only for a verified teacher and preser
   assert.throws(() => commitSheetEdits([saved], [change], { ...fresh, sourceRevision: "new" }));
   assert.throws(() => commitSheetEdits([row], [change], fresh));
   assert.throws(() => commitSheetEdits([saved], [change], { ...fresh, teacherRevisions: new Map([[row.teacherId, "bad"]]) }));
+});
+
+test("a saved default keeps zero only when typed for an eligible account", () => {
+  assert.deepEqual(savedRateRange("0", [0], true), [0]);
+  assert.deepEqual(savedRateRange("0", [0], false), []);
+  for (const blank of ["", "  "]) assert.deepEqual(savedRateRange(blank, [0], true), []);
+  assert.deepEqual(savedRateRange("0", [30, 0], true), [30]);
+  assert.deepEqual(savedRateRange("30", [45, 30, 45], false), [30, 45]);
 });

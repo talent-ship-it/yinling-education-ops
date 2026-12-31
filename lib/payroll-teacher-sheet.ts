@@ -42,14 +42,15 @@ type Book = ReturnType<typeof bookRows>;
 function bankFields(pay: Pay) {
   const parts = pay.currency === "CNY" ? [pay.bankAccount, pay.bankName]
     : [pay.currency === "AUD" ? pay.bankBsb : pay.bankName, pay.bankAccount];
-  return parts.map((v) => cell(v?.trim() || missing, pay.currency === "CNY" ? f.text : f.foreignText));
+  return parts.map((v) => cell(v?.trim() || (pay.unpaid ? null : missing), pay.currency === "CNY" ? f.text : f.foreignText));
 }
 
 function memoCell(pay: Pay, item: Student, adjustment: boolean) {
   const annotation = pay.annotations?.find((a) => a.sourceKey === item.sourceKey);
   const note = [annotation?.note, item.note].filter(Boolean).join(" · ");
-  const memo = cell(adjustment ? note : note ? `\n${note}` : "", pay.currency === "CNY" ? f.memo : f.foreignMemo);
-  if (!adjustment) memo.grade = annotation?.grade.trim() || missing;
+  const grade = adjustment ? "" : annotation?.grade.trim() || (pay.unpaid ? "" : missing);
+  const memo = cell(grade && note ? `\n${note}` : note, pay.currency === "CNY" ? f.memo : f.foreignMemo);
+  if (grade) memo.grade = grade;
   return memo;
 }
 
@@ -61,7 +62,7 @@ function detailRow(pay: Pay, item: Student, n: number, color: number, adjustment
   row[3] = cell(item.hours, domestic ? f.hours : f.foreignHours);
   const rate = detailPrice(pay, item.sourceKey);
   row[4] = cell(rate, domestic ? f.money : f.foreignMoney);
-  row[5] = formula(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>0),ROUND(D${n}*E${n},6),"${missing}")`,
+  row[5] = formula(`IF(AND(COUNT(D${n}:E${n})=2,E${n}>${pay.unpaid ? "=" : ""}0),ROUND(D${n}*E${n},6),"${missing}")`,
     Number((item.hours * rate).toFixed(6)), domestic ? f.money : f.foreignMoney);
   row[8] = memoCell(pay, item, adjustment);
   return row;
@@ -86,7 +87,7 @@ function teacherBlock(book: Book, teacher: SalaryTeacher, pay: Pay, index: numbe
       row[1] = cell(pay.teacherName, pay.currency === "CNY" ? f.bold : color);
       row[6] = sum(`D${start}:D${end}`, details.length, pay.payrollHours, 4, f.hours);
       row[7] = sum(`F${start}:F${end}`, details.length, pay.amount);
-      row[9] = cell(pay.section === "教务宝已消课" ? missing : pay.section, f.tier);
+      row[9] = cell(pay.section !== "教务宝已消课" ? pay.section : pay.unpaid ? null : missing, f.tier);
       [row[10], row[11]] = bankFields(pay);
       row[12] = cell(pay.paymentNote || null, f.memo);
     }
@@ -162,7 +163,7 @@ function region(book: Book, teachers: SalaryTeacher[], code: keyof typeof region
 
 function reviewGrade(item: Student, domestic: boolean) {
   const memo = cell(item.preview?.gradeReference ? "\n腾讯总表参考" : "", domestic ? f.memo : f.foreignMemo);
-  memo.grade = item.preview?.grade || missing;
+  memo.grade = item.preview?.grade || (item.preview?.rate === 0 ? "" : missing);
   return memo;
 }
 function reviewLine(item: Student, domestic: boolean, color: number) {
@@ -171,7 +172,7 @@ function reviewLine(item: Student, domestic: boolean, color: number) {
   row[2] = cell(item.name, domestic ? color : f.foreignName);
   row[3] = cell(item.hours ?? missing, f.hours);
   row[4] = cell(rate ?? missing, reference ? f.missing : f.money);
-  row[5] = cell(rate ? "待锁定" : missing, f.muted);
+  row[5] = cell(rate === undefined ? missing : "待锁定", f.muted);
   row[8] = reviewGrade(item, domestic);
   return row;
 }
@@ -199,7 +200,7 @@ function reviewBlocks(book: Book, teachers: SalaryTeacher[], index: number, regi
         row[1] = cell(teacher.name, region === "CNY" ? f.bold : color);
         row[6] = sum(`D${first}:D${last}`, items.length, completeHourSum(values) ?? missing, 4, f.hours);
         row[7] = cell(region ? "待锁定" : missing, f.muted);
-        row[9] = cell(item.preview?.tier || missing, f.tier);
+        row[9] = cell(item.preview?.tier || (item.preview?.rate === 0 ? null : missing), f.tier);
         row[12] = cell(note, f.memo);
       }
       book.add(row, heightFor(row));

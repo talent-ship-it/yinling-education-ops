@@ -25,6 +25,20 @@ export function payrollAdjustmentReview(
   return { action, sourceRevision: source.sourceRevision, sourceProjectionRevision: source.sourceProjectionRevision };
 }
 
+/** Priced lines must account for every payroll hour in the same direction: a reversal needs negative hours.
+ * Ledger hours keep six decimals, so a gap below one 0.0001 hour unit is rounding, not a missing price. */
+export function linesCoverHours(lines: readonly { hours?: unknown }[], hours: number) {
+  const covered = lines.reduce((sum, line) => sum + Number(line.hours), 0);
+  return hours === 0 || Math.round((covered - hours) * Math.sign(hours) * 1e6) > -100;
+}
+
+/** Lesson ledger lines add up to the payable total, so an excess means a missing reversal. So does any net reversal.
+ * Older manual rows may list each student of a group lesson and exceed the teacher total. */
+export function linesMatchPayable(lines: readonly { hours?: unknown }[], hours: number, source: unknown) {
+  if (source !== "lesson-occurrence-ledger" && hours >= 0) return linesCoverHours(lines, hours);
+  return Math.abs(Math.round((lines.reduce((sum, line) => sum + Number(line.hours), 0) - hours) * 1e6)) < 100;
+}
+
 export type PayrollDetailRate = Readonly<{ sourceKey: string; hours: number; rate: number }>;
 
 export function validDetailRates(value: unknown, lines: readonly { sourceKey?: unknown }[]): value is PayrollDetailRate[] {
@@ -53,7 +67,7 @@ export function detailPrice(pay: { hourlyRate: number; detailRates?: readonly Pa
 /** Four decimal places for role hours and whole cents for rates. Round once per teacher. */
 export function payrollSettlement(sourceHours: number, rate: number, adjustment?: PayrollHourAdjustment,
   rates: readonly PayrollDetailRate[] = []) {
-  if (adjustment !== undefined && (!validHourAdjustment(adjustment) || sourceHours <= 0 || rate <= 0 || rates.length)) return null;
+  if (adjustment !== undefined && (!validHourAdjustment(adjustment) || sourceHours <= 0 || rate < 0 || rates.length)) return null;
   const units = scaled(sourceHours, 10000) + (adjustment ? scaled(adjustment.hours, 10000) : 0);
   let remaining = units, product = 0;
   for (const entry of rates) {
