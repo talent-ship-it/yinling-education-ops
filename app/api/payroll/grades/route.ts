@@ -5,6 +5,7 @@ import { DEMO_COOKIE_NAME, getCurrentDemoSession } from "@/lib/demo-auth";
 import { hasFullAdminAccess, NIXON_COOKIE_NAME } from "@/lib/nixon-auth";
 import { melbourneHourDate } from "@/lib/monthly-hour-period";
 import { gradeReviews, payrollGrades, readGradeRoster } from "@/lib/payroll-grades";
+import { previous } from "@/lib/payroll-reference";
 import { callTencentDocsTool } from "@/lib/tencent-docs-smartsheet";
 
 export const dynamic = "force-dynamic";
@@ -34,7 +35,7 @@ async function readRoster(token: string) {
   if (!Array.isArray(sheets)) throw new Error("grade_sheet_unavailable");
   const targets = sheets.filter((sheet) => sheet?.sheet_id === sheetId && sheet.sheet_type === "worksheet" && !sheet.hidden);
   if (targets.length !== 1) throw new Error("grade_sheet_unavailable");
-  const rows = await readGradeRoster(targets[0].row_count, async (start_row, end_row, start_col, end_col) => {
+  const rows = await readGradeRoster(targets[0].row_count, targets[0].col_count, async (start_row, end_row, start_col, end_col) => {
     const result = await callTencentDocsTool({ token, name: "sheet.get_cell_data", arguments: {
       file_id, sheet_id: sheetId, start_row, end_row, start_col, end_col, return_csv: true,
     } });
@@ -45,7 +46,7 @@ async function readRoster(token: string) {
 }
 function validPupils(pupils: unknown): pupils is Parameters<typeof payrollGrades>[0] {
   return Array.isArray(pupils) && pupils.length > 0 && pupils.length <= 3000 && pupils.every((pupil) =>
-    [pupil?.name, pupil?.member, pupil?.original].every((v) => typeof v === "string" && v.length <= 200 && v.trim()));
+    [undefined, true].includes(pupil?.shared) && [pupil?.name, pupil?.member, pupil?.original].every((v) => typeof v === "string" && v.length <= 200 && v.trim()));
 }
 
 async function checkAccess() {
@@ -61,17 +62,23 @@ function validRequest(request: Request) {
   return request.headers.get("content-type")?.startsWith("application/json") && Number.isSafeInteger(size) && size > 0 && size <= 512_000;
 }
 
+// The roster holds today's grades only, so older months must not use it.
+function openMonth(month: unknown) {
+  const today = melbourneHourDate().slice(0, 7);
+  return month === today || month === previous(today);
+}
+
 // Read-only lookup. Keep the requested identities out of URLs, Tencent calls and error messages.
 export async function POST(request: Request) {
   const denied = await checkAccess();
   if (denied) return denied;
   if (!validRequest(request)) return noStore({ error: "年级核对请求无效。" }, 400);
   const body = await request.json().catch(() => null);
-  const month = melbourneHourDate().slice(0, 7);
-  if (body?.month !== month || !validPupils(body.pupils)) return noStore({ error: "仅可核对本月学生。" }, 400);
+  const month = body?.month;
+  if (!openMonth(month) || !validPupils(body.pupils)) return noStore({ error: "仅可核对本月或上月学生。" }, 400);
   try {
     const rows = await readRoster(process.env.TENCENT_DOCS_TOKEN?.trim() ?? "");
-    if (month !== melbourneHourDate().slice(0, 7)) throw new Error("grade_month_changed");
+    if (!openMonth(month)) throw new Error("grade_month_changed");
     const grades = payrollGrades(body.pupils, rows);
     return noStore({ month, grades, reviews: gradeReviews(body.pupils, rows, grades) });
   } catch {

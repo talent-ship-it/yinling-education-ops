@@ -9,7 +9,7 @@ import { commitSheetEdits, conversionRates, draftRate, regionChange, initialShee
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollTeacher } from "@/lib/payroll-branch-review";
 import type { SalaryPreview, SalaryRates, SalaryReview } from "@/lib/payroll-export";
-import { gradeQueries, gradeResponse, gradeReviewFor, gradeReviewLabels, referenceRows, sheetReferences, titledFor, withoutZeroRates, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { gradeQueries, gradeResponse, gradeReviewFor, gradeReviewLabels, previous, referenceRows, sheetReferences, titledFor, withoutZeroRates, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
 import { blankRates, monthDrafts, monthSheet, type MonthSheet } from "@/lib/payroll-month-import";
 import { melbourneHourDate } from "@/lib/monthly-hour-period";
 import type { JiaowubaoCompletedLessonFeed } from "./jiaowubao-completed-month-evidence";
@@ -37,6 +37,7 @@ type Props = {
 };
 const currencies = { CNY: "国内 · CNY", AUD: "澳洲 · AUD", NZD: "新西兰 · NZD" };
 const price = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const readTime = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const perPage = 12;
 
 function sourceBlocked(row: PayrollDisplayRow | undefined, feed: Props["feed"]) {
@@ -297,6 +298,16 @@ function regionUnclear(draft: SheetDraft, currency: Suggestions["currency"]) {
   if (!currency) return false;
   return draft.currency ? draft.currency !== currency : Boolean(draft.bankAccount || draft.bankBsb || draft.bankName);
 }
+/** The finished workbook leaves some grades blank; the live roster fills those in the same step. */
+function withRosterGrades(groups: Group[], drafts: Drafts): Drafts {
+  const result = new Map(drafts);
+  for (const group of groups) {
+    const draft = result.get(group.id) ?? group.draft;
+    const annotations = draft && group.suggestion && gradeChanges(group, draft, group.suggestion);
+    if (annotations) result.set(group.id, { ...draft, annotations });
+  }
+  return result;
+}
 /** Every blank the references can fill, as unsaved drafts for one review. */
 function suggestedDrafts(groups: Group[], props: Pick<Props, "history" | "feed">): Drafts {
   const drafts: Drafts = new Map();
@@ -509,21 +520,29 @@ function useReferences(month: string, source: string) {
     clear: () => { setData(undefined); setProblem(""); } };
 }
 
-async function loadGrades(month: string, items: Props["feed"]["items"], signal: AbortSignal) {
+async function loadGrades(month: string, items: Props["feed"]["items"], signal: AbortSignal): Promise<RosterResult> {
   const pupils = gradeQueries(items);
   if (!pupils.length) return { grades: new Map<string, string>(), reviews: new Map<string, string>() };
   const response = await fetch("/api/payroll/grades", { method: "POST", cache: "no-store", signal,
     headers: { "Content-Type": "application/json" }, body: JSON.stringify({ month, pupils }) });
   if (!response.ok) throw new Error("grade_lookup_failed");
   const data = await response.json();
-  return { grades: gradeResponse(month, pupils, data), reviews: gradeReviewLabels(pupils, data.reviews) };
+  return { grades: gradeResponse(month, pupils, data), reviews: gradeReviewLabels(pupils, data.reviews),
+    readAt: readTime.format(new Date()) };
+}
+
+type RosterResult = { readAt?: string; grades?: Map<string, string>; reviews?: Map<string, string> };
+// The roster holds today's grades only, so older months must not use it.
+function rosterMonth({ state, month }: Props["feed"]) {
+  const today = melbourneHourDate().slice(0, 7);
+  return state === "complete" && [today, previous(today)].includes(month);
 }
 
 function useRoster(feed: Props["feed"], source: string) {
   const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{ id: string; grades?: Map<string, string>; reviews?: Map<string, string> }>();
+  const [result, setResult] = useState<RosterResult & { id: string }>();
   const { month, items } = feed;
-  const active = feed.state === "complete" && month === melbourneHourDate().slice(0, 7);
+  const active = rosterMonth(feed);
   const id = active ? JSON.stringify([source, attempt]) : "";
   useEffect(() => {
     if (!id) return;
@@ -536,8 +555,8 @@ function useRoster(feed: Props["feed"], source: string) {
     return () => { current = false; clearTimeout(timeout); controller.abort(); };
   }, [id, month, items]);
   const resolved = active && result?.id === id;
-  return { loading: active && !resolved, grades: resolved ? result.grades : undefined, reviews: resolved ? result.reviews : undefined,
-    failed: resolved && !result.grades, retry: () => setAttempt((n) => n + 1) };
+  const { grades, reviews, readAt }: RosterResult = resolved ? result : {};
+  return { loading: active && !resolved, grades, reviews, readAt, failed: resolved && !grades, retry: () => setAttempt((n) => n + 1) };
 }
 
 function useFill(props: Props, groups: Group[] | null, setError: (text: string) => void, changePage: (n: number) => void) {
@@ -551,7 +570,8 @@ function useFill(props: Props, groups: Group[] | null, setError: (text: string) 
   };
   const fillMonth = (sheet: MonthSheet) => {
     const open = new Set(groups?.filter((group) => canFill(group, props)).map((group) => group.id));
-    fill(new Map([...monthDrafts(groups ?? [], sheet)].filter(([id]) => open.has(id))));
+    const drafts = new Map([...monthDrafts(groups ?? [], sheet)].filter(([id]) => open.has(id)));
+    fill(withRosterGrades((groups ?? []).filter((group) => open.has(group.id)), drafts));
   };
   // A file read may finish after the month or view changed; only the sheet still on screen may receive it.
   const receive = useRef<((sheet: MonthSheet) => void) | null>(null);
@@ -625,6 +645,8 @@ function GradeStatus({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disa
   if (roster.loading) return <small role="status">正在读取年级…</small>;
   if (roster.failed) return <small role="alert" className={styles.missing}>年级读取失败<button className="text-button" type="button"
     disabled={disabled} onClick={roster.retry}>重试</button></small>;
+  if (roster.readAt) return <small role="status">腾讯年级 {roster.readAt} <button className="text-button" type="button"
+    disabled={disabled} onClick={roster.retry}>重新读取</button></small>;
   return null;
 }
 function ApplyAll({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disabled: boolean }) {
@@ -635,7 +657,7 @@ function ApplyAll({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disable
 function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
   const file = useRef<HTMLInputElement>(null);
   const { refs, blocked, edits, groups } = ctx;
-  const disabled = blocked || edits.size > 0;
+  const disabled = blocked || ctx.roster.loading || edits.size > 0;
   const matches = groups?.filter((group) => group.suggestion?.currency).length ?? 0;
   const prices = groups?.reduce((n, group) => n + (group.suggestion?.rates.size ?? 0), 0) ?? 0;
   return <>

@@ -30,6 +30,10 @@ test("duplicate names, aliases and spelling evidence never transfer a grade", ()
     assert.deepEqual(grades, [null]);
     assert.deepEqual(gradeReviews([pupil], input, grades)[0][0], { row: 2, reason, confidence: "低" });
   }
+  const short = { name: "Eva（VIC）", original: "Eva", member: "9" };
+  const given = [["Eva王小红", "VIC", "Y8", ""], ["Eva", "VIC", "Y11", ""]];
+  assert.deepEqual(payrollGrades([short], given), [null]);
+  assert.deepEqual(gradeReviews([short], given, [null]), [[{ row: 3, reason: "同名待核", confidence: "低" }]]);
   const grades = payrollGrades([pupil], [row]);
   assert.deepEqual(grades, ["Y8"]);
   assert.deepEqual(gradeReviews([pupil], [row], grades), [[]]);

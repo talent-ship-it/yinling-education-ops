@@ -42,6 +42,11 @@ test("one import fills region, rates, grades, tier and payment for the whole tea
   assert.equal(source.has("after total"), false);
 });
 
+test("a grade typed as a number is imported and not treated as blank", () => {
+  const draft = fill(group([detail("A", 2)]), sheet(aud, row(1, "H Tea", "A", 2, 40, 8)))!;
+  assert.deepEqual(draft.annotations.map((entry) => entry.grade), ["8"]);
+});
+
 test("a changed, repeated or unpriced lesson never receives a default rate", () => {
   const items = [detail("A", 2), detail("B", 1)];
   for (const second of [row(null, null, "B", 3, 40), row(null, null, "B", 1, "缺少数据"), row(null, null, "Other", 1, 40)]) {
