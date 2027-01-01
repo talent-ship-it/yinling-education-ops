@@ -394,3 +394,39 @@ input::placeholder,textarea::placeholder { color:var(--muted); opacity:1; }
  .app-shell .teacher-leave-panel .panel-header { padding:16px; }
  .app-shell .teacher-leave-body { padding:0 16px 16px; }
 }
+
+/* With nowhere else to navigate, drop the sidebar: the brand moves to the top bar. */
+.topbar-brand { min-height:0; padding:0; }
+@media (min-width:761px) {
+  .app-shell[data-single-section] { grid-template-columns:minmax(0,1fr); }
+  .app-shell[data-single-section] .sidebar { display:none; }
+}
+
+/* Payroll page */
+@media (min-width:761px) { .view-heading:has(.payroll-month-picker) h1 { white-space:nowrap; } }
+#main-content .payroll-month-picker { align-items:center; display:flex; gap:8px; }
+#main-content .payroll-month-picker span { font-size:13px; white-space:nowrap; }
+.payroll-bar { align-items:flex-start; display:flex; flex-wrap:wrap; gap:12px 24px; justify-content:space-between; margin-bottom:16px; }
+.payroll-bar > .form-notice { background:transparent; border:0; flex:1 1 320px; font-size:13px; margin:0; padding:0; }
+.payroll-bar p { margin:2px 0 0; }
+.payroll-bar summary { color:var(--brand-deep); cursor:pointer; width:fit-content; }
+.payroll-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.payroll-summary { display:flex; flex-wrap:wrap; gap:16px 0; margin:0 0 16px; padding:16px 0; }
+.payroll-summary > div { flex:1 1 150px; padding:0 20px; }
+.payroll-summary > div + div { border-left:1px solid var(--line); }
+.payroll-summary dt { color:var(--muted); font-size:13px; }
+.payroll-summary dd { font-size:20px; font-variant-numeric:tabular-nums; font-weight:600; margin:2px 0 0; }
+.payroll-pending { margin-bottom:16px; overflow:hidden; }
+.payroll-pending .payroll-line-list { border:0; border-radius:0; padding:0 20px 12px; }
+@media (max-width:760px) {
+  .view-heading:has(.payroll-month-picker) { grid-template-columns:minmax(0,1fr); }
+  .heading-actions > .segmented { display:flex; grid-column:1 / -1; width:100%; }
+  .heading-actions > .segmented button { flex:1; }
+  .heading-actions > .segmented button:focus-visible { outline-offset:-2px; }
+  .payroll-actions { display:grid; grid-template-columns:1fr 1fr; width:100%; }
+  .payroll-actions > button { justify-content:center; }
+  .payroll-actions > .primary-button { order:-1; }
+  .payroll-actions > :is(.primary-button,:first-child) { grid-column:1 / -1; }
+  .payroll-summary > div { flex-basis:50%; }
+  .payroll-summary > div + div { border-left:0; }
+}

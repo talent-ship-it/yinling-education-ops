@@ -547,13 +547,20 @@ test("refresh retains both scroll positions while date and timezone navigation r
   await openLive(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("combobox", { name: "老师", exact: true }).selectOption("T1");
+  const weekLoaded = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/ava-calendar" && url.searchParams.get("end") === "2026-10-18T13:00:00.000Z";
+  });
   await page.locator('button[data-view="timeGridWeek"]').click();
+  await (await weekLoaded).finished();
   await expect(page.getByRole("button", { name: "刷新", exact: true })).toBeEnabled();
   const viewport = page.getByLabel("日历滚动区域", { exact: true });
   await viewport.evaluate((element) => { element.scrollLeft = 280; });
   const vertical = page.locator(".fc-timegrid-body").locator("xpath=ancestor::div[contains(@class,'fc-scroller')][1]");
   await vertical.evaluate((element) => { element.scrollTop = 300; });
+  const refreshed = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/ava-calendar");
   await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await (await refreshed).finished();
   await expect(page.locator("[data-event-id]")).toHaveCount(6);
   await expect.poll(() => viewport.evaluate((element) => element.scrollLeft)).toBe(280);
   await expect.poll(() => vertical.evaluate((element) => element.scrollTop)).toBe(300);
