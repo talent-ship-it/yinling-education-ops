@@ -327,7 +327,7 @@ test("retains core operations workflows and responsive UI", async () => {
   assert.match(client, /modal === "payrollNew"/);
   assert.match(client, /modal === "payrollEdit"/);
   assert.match(client, /type="month"/);
-  assert.match(client, /导出本月 Excel/);
+  assert.match(client, /导出课时/);
   assert.match(client, /编辑老师与费率/);
   assert.match(client, /<Pagination\s+page=\{safePayrollPage\}/);
   assert.match(client, /学生明细/);

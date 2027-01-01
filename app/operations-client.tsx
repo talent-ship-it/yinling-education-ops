@@ -4095,6 +4095,9 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   [canViewPayroll, isAdminView, isTeacherView, navigation]);
   const visibleMobileNavigation = useMemo(() => visibleNavigation.filter((item) => TEMPORARY_VISIBLE_SECTION_IDS.has(item.id)), [visibleNavigation]);
   const singleSection = visibleNavigation.every((item) => item.id === active);
+  const payrollFocus = canViewPayroll && visibleNavigation.length === 1 && singleSection && active === "payroll";
+  // Browser history can enter payroll while the search dialog is open.
+  if (payrollFocus && globalSearchOpen) setGlobalSearchOpen(false);
   const canOpenAvaCalendar = isAdminView || (isTeacherView ? teacherSectionIds : staffSectionIds).has("ava-calendar");
   const avaCalendarLabel = displayPreferences.language === "en-AU" ? "AVA calendar" : "AVA日历";
   const scopedStudents = useMemo(() => {
@@ -5788,7 +5791,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         const hasBlockingOverlay = Boolean(modal || confirmRequest || globalSearchOpen || displayPreferencesOpen || mobileMenuOpen);
-        if (!hasBlockingOverlay && !((modal === "exam" && examSubmissionBusy) || (modal === "legacyTaskDeadline" && legacyTaskDeadlineBusy))) openGlobalSearch();
+        if (!payrollFocus && !hasBlockingOverlay && !((modal === "exam" && examSubmissionBusy) || (modal === "legacyTaskDeadline" && legacyTaskDeadlineBusy))) openGlobalSearch();
         return;
       }
       if (event.key === "Escape") {
@@ -5810,7 +5813,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeGlobalSearch, confirmBusy, confirmRequest, displayPreferencesOpen, examSubmissionBusy, lessonPackageBusy, globalSearchOpen, legacyTaskDeadlineBusy, mobileMenuOpen, mobilePreview, modal, openGlobalSearch]);
+  }, [closeGlobalSearch, confirmBusy, confirmRequest, displayPreferencesOpen, examSubmissionBusy, lessonPackageBusy, globalSearchOpen, legacyTaskDeadlineBusy, mobileMenuOpen, mobilePreview, modal, openGlobalSearch, payrollFocus]);
 
   useLayoutEffect(() => {
     const overlayOpen = Boolean(modal || confirmRequest || globalSearchOpen || displayPreferencesOpen || mobileMenuOpen);
@@ -10008,6 +10011,32 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     </>;
   };
 
+  const renderPayrollControls = () => (
+      <>
+        <label className="payroll-month-picker">
+          <span>薪资月份</span>
+          <input
+            type="month"
+            value={activePayrollMonth}
+            disabled={jiaowubaoCompletedLessonExporting || payrollSheetState.edits.size > 0}
+            onChange={(event) => {
+              setPayrollMonthSelection(event.target.value);
+              setPayrollPage(1);
+              setSelectedPayrollKey("");
+            }}
+            aria-label="薪资月份"
+          />
+        </label>
+        <div className="segmented" role="group" aria-label="薪资视图">
+          {[false, true].map((advanced) => (
+            <button type="button" key={String(advanced)} className={payrollAdvanced === advanced ? "active" : ""}
+              aria-pressed={payrollAdvanced === advanced} disabled={payrollSheetState.edits.size > 0 || jiaowubaoCompletedLessonExporting}
+              onClick={() => setPayrollAdvanced(advanced)}>{advanced ? "审核与同步" : "工作表"}</button>
+          ))}
+        </div>
+      </>
+  );
+
   const renderPayroll = () => {
     const visiblePayroll = monthPayroll.filter((row) => {
       const matchesStatus =
@@ -10601,35 +10630,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
 
     return (
       <>
-        <ViewHeading
-          eyebrow="薪资管理"
-          title="课时与薪资"
-          actions={
-            <>
-              <label className="payroll-month-picker">
-                <span>薪资月份</span>
-                <input
-                  type="month"
-                  value={activePayrollMonth}
-                  disabled={jiaowubaoCompletedLessonExporting || sheetDirty}
-                  onChange={(event) => {
-                    setPayrollMonthSelection(event.target.value);
-                    setPayrollPage(1);
-                    setSelectedPayrollKey("");
-                  }}
-                  aria-label="薪资月份"
-                />
-              </label>
-              <div className="segmented" role="group" aria-label="薪资视图">
-                {[false, true].map((advanced) => (
-                  <button type="button" key={String(advanced)} className={payrollAdvanced === advanced ? "active" : ""}
-                    aria-pressed={payrollAdvanced === advanced} disabled={sheetDirty || jiaowubaoCompletedLessonExporting}
-                    onClick={() => setPayrollAdvanced(advanced)}>{advanced ? "审核与同步" : "工作表"}</button>
-                ))}
-              </div>
-            </>
-          }
-        />
+        {!payrollFocus && <ViewHeading eyebrow="薪资管理" title="课时与薪资" actions={renderPayrollControls()} />}
         {retries.map((request) => (
           <div className="form-notice" role="alert" key={request.receipts[0].after.id}>
             <CircleAlert size={16} />
@@ -10639,24 +10640,22 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         ))}
         <div className="payroll-bar">
           {jiaowubaoCompletedLessonLoading ? (
-            <div className="form-notice" role="status"><RefreshCw size={16} /> 正在读取 {activePayrollMonth} 的教务宝已消课快照…</div>
+            <div className="form-notice" role="status"><RefreshCw size={16} /> 正在读取课时…</div>
           ) : jiaowubaoCompletedLessonError ? (
-            <div className="form-notice" role="status"><CircleAlert size={16} /> 教务宝已消课快照暂时不可用；不会用空资料覆盖现有薪资记录。</div>
+            <div className="form-notice" role="status"><CircleAlert size={16} /> 课时暂时读取不到，原有薪资未改动。</div>
           ) : jiaowubaoCompletedLessonFeed?.state === "complete" ? (
             payrollAdvanced ? (
             <div className="form-notice" role="status"><Database size={16} /><div>
-              <strong>最近成功更新：{jiaowubaoCompletedLessonFeed.publishedAt ? <time dateTime={jiaowubaoCompletedLessonFeed.publishedAt}>{formatInstant(new Date(jiaowubaoCompletedLessonFeed.publishedAt), "Australia/Melbourne", displayPreferences)}</time> : "待确认"}（墨尔本时间）</strong>
-              <p>数据截至 {jiaowubaoCompletedLessonFeed.dataThrough} · {jiaowubaoCompletedLessonFeed.provisional ? "月中核对版" : "完整月份"}</p>
-              <p>{jiaowubaoCompletedLessonFeed.unmatchedStudentCount + jiaowubaoCompletedLessonFeed.ambiguousStudentCount} 条学生待核对，{jiaowubaoCompletedLessonFeed.teachers.reduce((count, teacher) => count + teacher.unresolvedLessonCount + teacher.unresolvedTrialLessonCount, 0)} 个老师来源项目待核对</p>
-              <details><summary>来源说明</summary><p>已接入 {jiaowubaoCompletedLessonFeed.rowCount} 条学生已消课明细和 {jiaowubaoCompletedLessonFeed.scheduleRowCount} 条已消课排课角色资料（均为 over=1）。学生明细补齐姓名；老师课时只取排课角色字段。待核对项目会作为只读来源明细附在 Excel 中，不写入薪资或付款资料。</p></details>
+              更新于 {jiaowubaoCompletedLessonFeed.publishedAt ? <time dateTime={jiaowubaoCompletedLessonFeed.publishedAt}>{formatInstant(new Date(jiaowubaoCompletedLessonFeed.publishedAt), "Australia/Melbourne", displayPreferences)}</time> : "待确认"} · 课时截至 {jiaowubaoCompletedLessonFeed.dataThrough}{jiaowubaoCompletedLessonFeed.provisional ? "（月中）" : ""}
+              {jiaowubaoCompletedLessonFeed.unmatchedStudentCount + jiaowubaoCompletedLessonFeed.ambiguousStudentCount > 0 && <strong className="payroll-missing">{jiaowubaoCompletedLessonFeed.unmatchedStudentCount + jiaowubaoCompletedLessonFeed.ambiguousStudentCount} 条学生待核对</strong>}
             </div></div>
-            ) : <div className="form-notice" role="status"><Database size={16} /> 数据截至 {jiaowubaoCompletedLessonFeed.dataThrough} · {jiaowubaoCompletedLessonFeed.provisional ? "月中核对版" : "完整月份"}</div>
+            ) : null
           ) : jiaowubaoCompletedLessonFeed?.state === "absent" ? (
-            <div className="form-notice" role="status"><CircleAlert size={16} /> {activePayrollMonth} 尚未成功更新，暂无已发布的课时资料。</div>
+            <div className="form-notice" role="status"><CircleAlert size={16} /> {activePayrollMonth} 课时尚未同步。</div>
           ) : null}
           {payrollAdvanced && <div className="payroll-actions">
           <button className="secondary-button" type="button" disabled={!canExportCurrentPayroll} title="仅导出课时，不含薪资和收款资料" onClick={() => void exportCurrentPayroll()}>
-            <Download size={17} /> {jiaowubaoCompletedLessonExporting ? "校验来源…" : "导出本月 Excel"}（仅课时）
+            <Download size={17} /> {jiaowubaoCompletedLessonExporting ? "校验来源…" : "导出课时"}
           </button>
           <button className="secondary-button" type="button"
             disabled={!canExportSalary}
@@ -10677,7 +10676,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             title={!hasCollectablePayrollDates ? "该月份暂无截至昨日的课时" : undefined}
             onClick={() => void syncJiaowubaoCompletedLessons()}
           >
-            <RefreshCw size={17} /> {jiaowubaoCompletedLessonSyncing ? "正在同步已消课…" : "同步教务宝已消课"}
+            <RefreshCw size={17} /> {jiaowubaoCompletedLessonSyncing ? "正在同步…" : "同步教务宝"}
           </button>
           <button
             className="secondary-button"
@@ -10685,7 +10684,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             disabled={jiaowubaoCompletedLessonExporting}
             onClick={() => setModal("payrollNew")}
           >
-            <UserPlus size={17} /> 新增老师薪资
+            <UserPlus size={17} /> 新增薪资记录
           </button>
           </div>}
         </div>
@@ -10710,21 +10709,21 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
         {payrollAdvanced && <>
         <dl className="panel payroll-summary">
           <div><dt>薪资表课时</dt><dd>{formatPayrollHours(totalHours)}</dd></div>
-          <div><dt>需要核对</dt><dd>{monthPayroll.filter((row) => row.status === "需核对").length} 位</dd></div>
-          <div><dt>人民币薪资</dt><dd>{formatMoney(cnyTotal, "CNY")}</dd></div>
-          <div><dt>澳币薪资</dt><dd>{formatMoney(audTotal, "AUD")}</dd></div>
-          {monthPayroll.some((row) => row.currency === "NZD") && <div><dt>新西兰元薪资</dt><dd>{formatMoney(nzdTotal, "NZD")}</dd></div>}
+          <div><dt>需要核对</dt><dd className={monthPayroll.some((row) => row.status === "需核对") ? "payroll-missing" : undefined}>{monthPayroll.filter((row) => row.status === "需核对").length} 位</dd></div>
+          <div><dt>人民币薪资</dt><dd className={cnyTotal === undefined ? "payroll-missing" : undefined}>{formatMoney(cnyTotal, "CNY")}</dd></div>
+          <div><dt>澳币薪资</dt><dd className={audTotal === undefined ? "payroll-missing" : undefined}>{formatMoney(audTotal, "AUD")}</dd></div>
+          {monthPayroll.some((row) => row.currency === "NZD") && <div><dt>新西兰元薪资</dt><dd className={nzdTotal === undefined ? "payroll-missing" : undefined}>{formatMoney(nzdTotal, "NZD")}</dd></div>}
         </dl>
         {sourceOnlyPayrollTeachers.length > 0 ? (
           <section className="panel payroll-pending" aria-label="教务宝待核对老师">
-            <div className="panel-header"><div><h2>教务宝待核对老师</h2></div></div>
+            <div className="panel-header"><div><h2>待核对老师</h2></div></div>
             <div className="payroll-line-list">
               {sourceOnlyPayrollTeachers.map(({ summary, countLabel }) => (
                 <div className="payroll-line" key={summary.identityKey}>
                   <span><strong>{summary.sourceTeacherName ?? summary.teacherName ?? "未命名老师"}</strong></span>
                   <span>{summary.sourceHours === null ? "课时待核对" : formatHours(summary.sourceHours)}</span>
                   <span>{countLabel}</span>
-                  <span>{jiaowubaoCompletedLessonSourceReviewLabel(summary)}</span>
+                  <span className="payroll-missing">{jiaowubaoCompletedLessonSourceReviewLabel(summary)}</span>
                 </div>
               ))}
             </div>
@@ -14839,11 +14838,13 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
       </aside>
       <section className="main-stage">
         <header className="topbar">
-          {singleSection && <div className="brand topbar-brand"><span className="brand-mark">吟</span><strong>吟领教务</strong></div>}
-          <div className="breadcrumb" aria-hidden="true" />
+          {singleSection && <div className="brand topbar-brand"><span className="brand-mark">吟</span>{payrollFocus ? <h1>课时与薪资</h1> : <strong>吟领教务</strong>}</div>}
+          {payrollFocus ? <div className="payroll-controls">{renderPayrollControls()}</div> : <div className="breadcrumb" aria-hidden="true" />}
           <div className="top-actions">
-            <button className="top-search" type="button" data-global-search-trigger onClick={(event) => openGlobalSearch(event.currentTarget)}><Search size={16} /> {interfaceText.search} <kbd>Cmd K</kbd></button>
-            <IconButton label={displayPreferences.language === "en-AU" ? "View reminders" : "查看提醒"} onClick={() => setActive("dashboard")}><ListTodo size={18} /></IconButton>
+            {!payrollFocus && <>
+              <button className="top-search" type="button" data-global-search-trigger onClick={(event) => openGlobalSearch(event.currentTarget)}><Search size={16} /> {interfaceText.search} <kbd>Cmd K</kbd></button>
+              <IconButton label={displayPreferences.language === "en-AU" ? "View reminders" : "查看提醒"} onClick={() => setActive("dashboard")}><ListTodo size={18} /></IconButton>
+            </>}
             {sharedSyncState !== "synced" ? <span
               className={`live-sync ${sharedSyncState}`}
               role={sharedSyncState === "conflict" || sharedSyncState === "error" || sharedSyncState === "offline" ? "alert" : "status"}

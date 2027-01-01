@@ -2,7 +2,7 @@
 
 import { payrollRowIsCurrent } from "@/lib/jiaowubao-completed-lesson-payroll-evidence";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Download, Filter, Save, Search } from "lucide-react";
+import { Download, Save, Search } from "lucide-react";
 import { branchCoverage, completeHourGroups, completeHourRecords, payrollStudentDetails, payrollZeroHourSourceKeys } from "@/lib/payroll-complete-hours";
 import { commitSheetEdits, conversionRates, draftRate, regionChange, initialSheetDraft, issueLabels, rosterTestAccount, sheetIssues, sheetSelection, validSheetRate,
   type SheetDraft, type SheetFocus, type SheetVersion } from "@/lib/payroll-sheet-editor";
@@ -133,7 +133,7 @@ function reviewFlags(groups: Group[], rates: SalaryRates): SalaryReview {
   }))]));
 }
 
-type Detail = ReturnType<typeof displayRows>[number];
+type Detail = ReturnType<typeof displayRows>[number] & { hit?: boolean };
 type Update = (value: Partial<SheetDraft>) => void;
 
 function salaryChanges(groups: Group[], drafts: Drafts, rows: PayrollRow[], version: SheetVersion) {
@@ -169,9 +169,9 @@ function NoteCells({ draft, item, update }: { draft: SheetDraft; item: Detail; u
   };
   return <>
     <td><SheetInput maxLength={48} {...fieldProps(`${item.name} 年级`, item.grade, (v) => set("grade", v), item.issues.includes("grade"))}
-      placeholder={item.preview?.grade || (draftRate(draft) === 0 ? "—" : "待补")} />{!item.grade && item.preview?.grade && <small>腾讯总表参考</small>}
+      placeholder={item.preview?.grade || (draftRate(draft) === 0 ? "—" : "待补")} />{!item.grade && item.preview?.grade && <small>腾讯参考</small>}
       {review &&
-        <small>人工核对腾讯总表 · {review}</small>}</td>
+        <small className={styles.flag}>腾讯总表{review}</small>}</td>
     <td><SheetInput maxLength={250} {...fieldProps(`${item.name} 薪资备注`, item.note, (v) => set("note", v))} /></td>
   </>;
 }
@@ -219,13 +219,24 @@ function TeacherFields({ draft, group, issues, update, span }: { draft: SheetDra
   </>;
 }
 
-function SelectTeacher({ groups, selected, set }: { groups: Group[]; selected: string; set: (id: string) => void }) {
-  return <label className={styles.picker}><Search size={14} aria-hidden />
-    <select aria-label="筛选老师" value={selected} onChange={(event) => set(event.target.value)}>
-      <option value="">全部老师</option>
-      {groups.map(({ name, id }, index) => <option key={id} value={id}>{name} · {index + 1}</option>)}
-    </select>
+function SheetSearch({ value, set }: { value: string; set: (value: string) => void }) {
+  return <label className={styles.search}><Search size={16} aria-hidden />
+    <input type="search" aria-label="搜索老师或学生" placeholder="搜索老师或学生" autoComplete="off" value={value} onChange={(event) => set(event.target.value)} />
   </label>;
+}
+
+const issueChips = { source: "来源待核对", branch: "分校待核实", currency: "缺地区", rate: "缺时薪", grade: "缺年级", tier: "缺分层", bank: "缺收款资料", fx: "缺汇率", name: "缺姓名" };
+
+function IssueFilters({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
+  const { matched, filter, setFilter, changePage } = ctx;
+  const chips = Object.entries(issueChips).map(([key, label]) => ({ key, label,
+    count: matched.filter((entry) => entry.details.some((item) => item.issues.includes(key))).length }));
+  const choose = (key: string) => { setFilter(key); changePage(1); };
+  return <div className={styles.chips} role="group" aria-label="按缺失项筛选">
+    <button type="button" aria-pressed={!filter} onClick={() => choose("")}>全部老师 <b>{matched.length}</b></button>
+    {chips.filter(({ key, count }) => count || key === filter).map(({ key, label, count }) => <button type="button" key={key}
+      className={styles.issue} aria-pressed={filter === key} onClick={() => choose(filter === key ? "" : key)}>{label} <b>{count}</b></button>)}
+  </div>;
 }
 
 function Exchange({ code, value, set, required }: { code: string; value: string; set: (value: string) => void; required: boolean }) {
@@ -237,7 +248,7 @@ function gridStatus(row: PayrollDisplayRow | undefined, dirty: boolean, issues: 
   if (!row || row.paymentReviewOnly) return "来源待核";
   if (dirty) return "未保存";
   if (row.status === "已锁定") return row.status;
-  return issues.length ? "待核对" : row.status;
+  return issues.length ? `${issues.length} 项待处理` : row.status;
 }
 
 function termChanges(draft: SheetDraft, basis?: Suggestions) {
@@ -279,7 +290,7 @@ function NameCell({ number, draft, group, span, update, dirty, issues, actions }
   return <th rowSpan={span} scope="rowgroup">
     <div className={styles.identity}><small>{number}</small>{draft ? <SheetInput maxLength={100} {...fieldProps("教师姓名", draft.teacherName,
       (teacherName) => update({ teacherName }), issues.includes("name"))} /> : <strong>{group.name}</strong>}</div>
-    <div className={styles.status}><span>{gridStatus(group.row, dirty, issues)}</span>{actions}
+    <div className={styles.status}><span className={issues.length && !dirty ? styles.missing : undefined} title={issues.map((key) => issueLabels[key as keyof typeof issueLabels]).join("、")}>{gridStatus(group.row, dirty, issues)}</span>{actions}
       {reference && <button type="button" className="text-button" disabled={readOnly}
         title="带入空白项，需核实后保存。全部学生逐项对应且上月同价才带入统一时薪。" onClick={() => update(reference)}>采用参考</button>}</div>
   </th>;
@@ -324,9 +335,9 @@ function rateHint(item: Detail) {
 
 function Learner({ item, source }: { item: Detail; source: boolean }) {
   return <>
-    <td className={item.issues.includes("source") ? styles.flag : ""}>{item.name.replaceAll("（关联待核对）", "")}
+    <td className={item.issues.includes("source") ? styles.flag : ""}>{item.hit ? <mark>{item.name.replaceAll("（关联待核对）", "")}</mark> : item.name.replaceAll("（关联待核对）", "")}
       {rateHint(item)}
-      {item.excluded ? <small>未计入草稿</small> : item.ambiguous || source ? <small>来源待核对</small> : null}</td>
+      {item.excluded ? <small>未计入</small> : item.ambiguous || source ? <small>待核对</small> : null}</td>
     <td className={styles.number}>{item.hours ?? "待核"}</td>
   </>;
 }
@@ -363,7 +374,7 @@ function TeacherRows({ group, draft, details, number, actions, update, dirty, re
     {details.map((item, i) => <tr key={item.sourceKey ?? i}>
       {!i && <NameCell {...priced} number={number} draft={draft} dirty={dirty} actions={actions} group={group} />}
       <Learner item={item} source={!draft} />
-      {!draft ? <td colSpan={12} className={styles.flag}>仅列来源课时，需核对教师身份或课节资料</td> : <>
+      {!draft ? <td colSpan={12} className={styles.flag}>老师或课节待核对</td> : <>
         <DetailRate draft={draft} item={item} update={update} first={i === 0} />
         {!i && <RateCells {...priced} draft={draft} readOnly={readOnly} suggestion={group.suggestion} />}
         <td className={styles.number}>{subtotal(item, draft, !!settlement)}</td>
@@ -407,18 +418,33 @@ function sheetActions(props: Props, group: Group, blocked: boolean) {
 const headers = ["教师姓名", "学生姓名", "课时", "本月时薪", "地区 / 币种", "合计", "总课时", "预计总薪资", "年级", "薪资备注", "薪资分层", "账号 / BSB", "开户行 / ACC", "付款备注", "授课分校"];
 const widths = [180, 175, 70, 96, 144, 96, 88, 110, 104, 166, 128, 155, 166, 170, 155];
 
-function selection(groups: Group[], edits: Drafts, fx: SalaryRates, teacher: string, filter: string, focus?: SheetFocus) {
+// Teacher edits cover the whole month, so a student match keeps every row of that teacher visible.
+function searchRows(names: (string | undefined)[], items: Detail[], query: string, editing: boolean) {
+  const term = query.trim().toLocaleLowerCase();
+  if (!term) return items;
+  const rows = items.map((item) => ({ ...item, hit: item.name.toLocaleLowerCase().includes(term) }));
+  const found = editing || names.some((name) => name?.toLocaleLowerCase().includes(term)) || rows.some((item) => item.hit);
+  return found ? rows : [];
+}
+
+function selection(groups: Group[], edits: Drafts, fx: SalaryRates, query: string, filter: string, focus?: SheetFocus) {
   return groups.map((group, i) => {
     const draft = edits.get(group.id) ?? group.draft;
-    const items = displayRows(group, draft, fx);
-    const details = sheetSelection(items, teacher, filter, focus);
+    const items = searchRows([group.name, draft?.teacherName], displayRows(group, draft, fx), query, focus?.teacher === group.id);
+    const found = sheetSelection(items, "", filter, focus);
+    const details = query.trim() && found.length ? items : found;
     return { group, draft, details, number: i + 1 };
   }).filter((entry) => entry.details.length);
 }
 
-const issueColumn: Record<string, number> = { rate: 3, currency: 4, grade: 8, tier: 10, bank: 11, branch: 14 };
+function sheetViews(groups: Group[], edits: Drafts, fx: SalaryRates, query: string, filter: string, focus?: SheetFocus) {
+  // Counts use the real search result; only the displayed rows keep the teacher being edited.
+  return { matched: selection(groups, edits, fx, query, ""), visible: selection(groups, edits, fx, query, filter, focus) };
+}
 
-function useSheetViewport(filter: string, teacher: string, page: number, empty: boolean) {
+const issueColumn: Record<string, number> = { rate: 3, currency: 4, fx: 4, grade: 8, tier: 10, bank: 11, branch: 14 };
+
+function useSheetViewport(filter: string, query: string, page: number, empty: boolean) {
   const viewport = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const pane = viewport.current;
@@ -426,7 +452,7 @@ function useSheetViewport(filter: string, teacher: string, page: number, empty: 
     const col = pane.querySelectorAll("thead th")[issueColumn[filter]] as HTMLElement | undefined;
     pane.scrollLeft = col ? Math.max(0, col.offsetLeft - widths[0] - 12) : 0;
     pane.scrollTop = 0;
-  }, [filter, teacher, page, empty]);
+  }, [filter, query, page, empty]);
   return viewport;
 }
 
@@ -491,7 +517,7 @@ function useSheet(props: Props) {
   const source = JSON.stringify([feed.month, feed.revision, feed.projectionRevision, props.operator]);
   const refs = useReferences(feed.month, source);
   const roster = useRoster(feed, source);
-  const [teacher, setTeacher] = useState("");
+  const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
   const [focus, setFocus] = useState<SheetFocus>();
   const [aud, setAud] = useState("");
@@ -505,7 +531,7 @@ function useSheet(props: Props) {
   const { rates, error: rateError } = rateInfo(aud, nzd);
   const stale = edits.size > 0 && stamp !== props.stamp;
   const blocked = busy || saving || stale || refs.loading;
-  const visible = selection(list, edits, rates, teacher, filter, focus);
+  const { matched, visible } = sheetViews(list, edits, rates, query, filter, focus);
   const pages = Math.max(1, Math.ceil(visible.length / perPage));
   const current = Math.min(pages, page);
   const displayed = visible.slice((current - 1) * perPage, current * perPage);
@@ -531,18 +557,16 @@ function useSheet(props: Props) {
     }
   };
   const uses = (currency: string) => list.some((g) => (edits.get(g.id) ?? g.draft)?.currency === currency);
-  return { groups, edits, teacher, setTeacher, visible, changePage, filter, setFilter, aud, setAud, nzd, setNzd, uses,
+  return { groups, edits, query, setQuery, matched, visible, changePage, filter, setFilter, aud, setAud, nzd, setNzd, uses,
     save, refs, roster, error: error || refs.problem, saving, blocked, reset, stale, rates, rateError, displayed, current, pages, update };
 }
 
 function GradeStatus({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disabled: boolean }) {
-  const { roster, groups } = ctx;
-  if (roster.loading) return <small role="status">正在核对腾讯年级…</small>;
-  if (roster.failed) return <small role="alert">腾讯年级未核实，未使用旧年级。<button className="text-button" type="button"
+  const { roster } = ctx;
+  if (roster.loading) return <small role="status">正在读取年级…</small>;
+  if (roster.failed) return <small role="alert" className={styles.missing}>年级读取失败<button className="text-button" type="button"
     disabled={disabled} onClick={roster.retry}>重试</button></small>;
-  if (!roster.grades) return null;
-  const grades = groups?.reduce((n, group) => n + (group.suggestion?.grades.size ?? 0), 0) ?? 0;
-  return <small role="status">{grades} 条有腾讯年级参考</small>;
+  return null;
 }
 function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
   const file = useRef<HTMLInputElement>(null);
@@ -560,27 +584,27 @@ function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
     <button type="button" disabled={disabled} className="text-button" title="本机匹配上月薪资表，不上传文件或导入银行资料"
       onClick={() => file.current?.click()}>{refs.loading ? "正在匹配…" : refs.basis ? "更换上月表" : "参考上月表"}</button>
     {refs.basis && <button type="button" className="text-button" disabled={disabled} onClick={refs.clear}>移除参考</button>}
-    {(refs.basis || matches > 0) && <small role="status">{matches} 位有地区参考，{prices} 条有时薪参考 · 导出时标明来源</small>}
+    {(refs.basis || matches > 0) && <small role="status">{matches} 位有地区参考，{prices} 条有时薪参考</small>}
   </>;
 }
 
 function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props: Props }) {
-  const { groups, edits, teacher, setTeacher, changePage, filter, setFilter, save, saving, blocked, reset, rates, rateError } = ctx;
+  const { groups, edits, query, setQuery, changePage, save, saving, blocked, reset, rates, rateError, aud, setAud, nzd, setNzd, uses } = ctx;
   if (!groups) return null;
   const disabled = [blocked, ctx.roster.loading, !props.canExport, !!edits.size, !!rateError].some(Boolean);
+  const dirty = edits.size > 0;
   return (<div className={styles.toolbar}>
-      <SelectTeacher groups={groups} selected={teacher} set={(id) => { setTeacher(id); changePage(1); }} />
-      <label className={styles.picker}><Filter size={14} aria-hidden /><select aria-label="筛选问题单元格" value={filter}
-        onChange={(e) => { setFilter(e.target.value); changePage(1); }}>
-        <option value="">全部明细</option><option value="issues">只看问题格</option>
-        {Object.entries(issueLabels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
-      </select></label>
-      {(filter || teacher) && <button type="button" className="text-button" onClick={() => { setFilter(""); setTeacher(""); changePage(1); }}>清除筛选</button>}
+      <SheetSearch value={query} set={(value) => { setQuery(value); changePage(1); }} />
+      <ReferencePicker ctx={ctx} />
       <div className={styles.spacer} />
-      {edits.size > 0 && <button type="button" className="text-button" disabled={saving} onClick={reset}>放弃修改</button>}
-      <button type="button" className="secondary-button" disabled={blocked || !edits.size} onClick={() => void save()}>
-        <Save size={16} />{saving ? "保存中…" : `保存修改${edits.size ? ` (${edits.size})` : ""}`}</button>
-      <button type="button" className="primary-button" disabled={disabled}
+      <div className={styles.rates} role="group" aria-label="本次导出汇率">
+        <Exchange code="AUD" value={aud} set={setAud} required={uses("AUD")} />
+        <Exchange code="NZD" value={nzd} set={setNzd} required={uses("NZD")} />
+      </div>
+      {dirty && <button type="button" className="text-button" disabled={saving} onClick={reset}>放弃修改</button>}
+      <button type="button" className={dirty ? "primary-button" : "secondary-button"} disabled={blocked || !dirty} onClick={() => void save()}>
+        <Save size={16} />{saving ? "保存中…" : `保存修改${dirty ? ` (${edits.size})` : ""}`}</button>
+      <button type="button" className={dirty ? "secondary-button" : "primary-button"} disabled={disabled}
         onClick={() => props.exportSheet(rates, reviewFlags(groups, rates))}>
         <Download size={16} />{props.feed.provisional ? "导出月中核对 Excel" : "导出整月 Excel"}</button>
     </div>);
@@ -593,8 +617,8 @@ function SheetAlert({ stale, error, rateError }: { stale: boolean; error: string
 
 export default function PayrollSheet(props: Props) {
   const ctx = useSheet(props);
-  const viewport = useSheetViewport(ctx.filter, ctx.teacher, ctx.current, !ctx.visible.length);
-  const { groups, edits, visible, changePage, aud, setAud, nzd, setNzd, uses, blocked, displayed, current, pages, update } = ctx;
+  const viewport = useSheetViewport(ctx.filter, ctx.query, ctx.current, !ctx.visible.length);
+  const { groups, edits, visible, changePage, blocked, displayed, current, pages, update } = ctx;
   if (!groups) return <div className="form-notice" role="alert">
     课时有重复或月份不符，请先核对来源。
     {edits.size > 0 && <button type="button" className="text-button" disabled={ctx.saving} onClick={ctx.reset}>放弃修改</button>}
@@ -604,15 +628,10 @@ export default function PayrollSheet(props: Props) {
   return <section className={styles.sheet} aria-label="教师薪资工作表">
     <SheetToolbar ctx={ctx} props={props} />
     <div className={styles.meta}>
-      <span role="status">{visible.length} / {groups.length} 位老师 · {visible.reduce((n, item) => n + item.details.length, 0)} 条明细</span>
-      {coverage && <span>{coverage} · 关联候选须人工核实分校</span>}
-      <span>{props.feed.provisional ? "月中核对 · 整月更新后可锁定" : "锁定后导出应付金额和收款资料"}</span>
-      <ReferencePicker ctx={ctx} />
-      <div className={styles.rates} role="group" aria-label="本次导出汇率">
-        <span>本次导出汇率</span>
-        <Exchange code="AUD" value={aud} set={setAud} required={uses("AUD")} />
-        <Exchange code="NZD" value={nzd} set={setNzd} required={uses("NZD")} />
-      </div>
+      <IssueFilters ctx={ctx} />
+      <div className={styles.spacer} />
+      {coverage && <span className={styles.missing}>{coverage}</span>}
+      <span role="status">{visible.reduce((n, item) => n + item.details.length, 0)} 条明细 · 截至 {props.feed.dataThrough}{props.feed.provisional ? "（月中，暂不能锁定）" : ""}</span>
     </div>
     <SheetAlert {...ctx} />
     {visible.length ? <div ref={viewport} className={styles.viewport} role="region" aria-label="薪资明细，可横向滚动" tabIndex={0}>
@@ -631,11 +650,11 @@ export default function PayrollSheet(props: Props) {
         </GradeReviews.Provider>
       </table>
     </div> : <p className={styles.empty}>没有符合条件的明细</p>}
-    <footer className={styles.meta}>
-      <span>黄色为待核对项 · 时薪适用于该老师当月全部课时</span><div className={styles.spacer} />
+    {pages > 1 && <footer className={styles.meta}>
+      <div className={styles.spacer} />
       <button type="button" className="secondary-button" onClick={() => changePage(current - 1)} disabled={current === 1}>上一页</button>
       <span>{current} / {pages}</span>
       <button type="button" className="secondary-button" onClick={() => changePage(current + 1)} disabled={current === pages}>下一页</button>
-    </footer>
+    </footer>}
   </section>;
 }
