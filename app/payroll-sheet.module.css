@@ -20,6 +20,7 @@
 .meta { padding: 6px 16px 12px; font-size: 12px; color: var(--muted); gap: 10px; }
 footer.meta { padding-block: 10px; }
 .spacer { flex: 1; }
+.rates { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-left: auto; }
 .picker, .exchange input {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -51,7 +52,7 @@ footer.meta { padding-block: 10px; }
 .alert, .empty { margin: 0; padding: 14px 16px; font-size: 13px; }
 .viewport {
   overflow: auto;
-  max-height: min(66vh, 740px);
+  max-height: max(min(66vh, 740px), calc(100dvh - 330px));
   border-block: 1px solid var(--line);
   overscroll-behavior-inline: contain;
   scroll-padding: 48px 12px 12px 188px;
@@ -87,6 +88,8 @@ footer.meta { padding-block: 10px; }
   .picker select { flex: 1; width: 100%; }
   .toolbar, .meta { padding-inline: 10px; }
   .toolbar .spacer, .meta .spacer { display: none; }
+  .rates { margin-left: 0; }
+  .rates > span:first-child { flex-basis: 100%; }
   .viewport tbody th, .viewport thead th:first-child { left: auto; }
   .viewport { scroll-padding-left: 8px; }
   .sheet .toolbar button, .status button, .sheet table input:not([type="checkbox"]), .sheet table select { min-height: 42px; }

@@ -576,7 +576,6 @@ function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props:
         {Object.entries(issueLabels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
       </select></label>
       {(filter || teacher) && <button type="button" className="text-button" onClick={() => { setFilter(""); setTeacher(""); changePage(1); }}>清除筛选</button>}
-      <ReferencePicker ctx={ctx} />
       <div className={styles.spacer} />
       {edits.size > 0 && <button type="button" className="text-button" disabled={saving} onClick={reset}>放弃修改</button>}
       <button type="button" className="secondary-button" disabled={blocked || !edits.size} onClick={() => void save()}>
@@ -608,10 +607,12 @@ export default function PayrollSheet(props: Props) {
       <span role="status">{visible.length} / {groups.length} 位老师 · {visible.reduce((n, item) => n + item.details.length, 0)} 条明细</span>
       {coverage && <span>{coverage} · 关联候选须人工核实分校</span>}
       <span>{props.feed.provisional ? "月中核对 · 整月更新后可锁定" : "锁定后导出应付金额和收款资料"}</span>
-      <div className={styles.spacer} />
-      <span>本次导出汇率</span>
-      <Exchange code="AUD" value={aud} set={setAud} required={uses("AUD")} />
-      <Exchange code="NZD" value={nzd} set={setNzd} required={uses("NZD")} />
+      <ReferencePicker ctx={ctx} />
+      <div className={styles.rates} role="group" aria-label="本次导出汇率">
+        <span>本次导出汇率</span>
+        <Exchange code="AUD" value={aud} set={setAud} required={uses("AUD")} />
+        <Exchange code="NZD" value={nzd} set={setNzd} required={uses("NZD")} />
+      </div>
     </div>
     <SheetAlert {...ctx} />
     {visible.length ? <div ref={viewport} className={styles.viewport} role="region" aria-label="薪资明细，可横向滚动" tabIndex={0}>
