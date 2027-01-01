@@ -23,7 +23,8 @@ test("bank suggestions require one complete same-ID locked prior record and empt
   assert.deepEqual(get(saved), { bankBsb: saved.bankBsb, bankAccount: saved.bankAccount });
   assert.equal(get(saved, saved), undefined);
   for (const fields of [{ teacherId: "other" }, { teacherName: "Other" }, { month: "2026-11" }, { bankBsb: "~" }, { bankAccount: "待核对" },
-    { source: "manual" }, { status: "需核对" }, { lockedBy: "" }, { bankAccount: "=1+1" }, { bankBsb: "12" }]) {
+    { source: "manual" }, { status: "需核对" }, { lockedBy: "" }, { bankAccount: "=1+1" }, { bankBsb: "12" },
+    { bankAccount: "1234" }, { bankAccount: "1--2345" }, { bankAccount: "001 234" }]) {
     assert.equal(get({ ...saved, ...fields }), undefined);
   }
 });
@@ -106,6 +107,32 @@ test("reject price reuse across students, trials, duplicate teachers, formula ce
   const stale = { ...old, cells: old.cells.map((c) => c.column === 5 ? { ...c, formula: "=1" } : c) };
   for (const source of [[stale], [old, line(5, null, null, "Student A", 2, 29)], [old, line(5, 2, "H Tea", "Student A", 2, 25)]]) {
     assert.equal(sheetReferences(period, [target], [], [], data(source)).get(target.id)?.rate, undefined);
+  }
+});
+
+test("payment labels neither hide a teacher nor separate two rows with the same name", () => {
+  const labelled = line(4, 1, "H Tea（对公）", "Student A", 2, 25);
+  assert.equal(sheetReferences(period, [target], [], [], data([labelled])).get(target.id)?.rate, 25);
+  const other = line(5, 2, "H Tea（对公）", "Student A", 2, 30);
+  const unnumbered = line(6, null, "H Tea（对公）", "Student A", 2, 30);
+  const texted = line(6, "2", "H Tea（对公）", "Student A", 2, 30);
+  const later = line(7, 3, "H Tea（对公）", "Student A", 2, 30);
+  for (const rows of [[old, other], [other, old], [old, head[2], later], [later, head[2], old], [old, unnumbered], [old, texted],
+    [old, line(6, "说明"), later], [old, line(6, "待核对教师课时"), later],
+    [old, line(6, "待核对", "H Tea（支付宝）", "Student A", 2, 30)]]) {
+    assert.equal(sheetReferences(period, [target], [], [], data(rows)).get(target.id)?.rates.size ?? 0, 0);
+  }
+  for (const label of ["待核对", " 待核对", "待确认", "2", 2, null]) {
+    const early = line(2, label, "H Tea（支付宝）", "Student A", 2, 30);
+    for (const rows of [[head[0], early, head[1], head[2], old], [...head, old, early]]) {
+      const basis = referenceRows(period, rows);
+      assert.equal(basis.get("h tea"), null);
+      assert.equal(sheetReferences(period, [target], [], [], basis).get(target.id)?.rates.size ?? 0, 0);
+    }
+  }
+  const next = line(7, 2, "Z", "Student Z", 1, 30);
+  for (const between of [head[2], texted]) {
+    assert.equal(data([old, between, next]).get("z")?.pairs.get("student z"), 30);
   }
 });
 

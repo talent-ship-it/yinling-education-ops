@@ -9,7 +9,8 @@ import { commitSheetEdits, conversionRates, draftRate, regionChange, initialShee
 import { payrollSettlement } from "@/lib/payroll-settlement";
 import type { PayrollTeacher } from "@/lib/payroll-branch-review";
 import type { SalaryPreview, SalaryRates, SalaryReview } from "@/lib/payroll-export";
-import { gradeQueries, gradeResponse, gradeReviewFor, gradeReviewLabels, referenceRows, sheetReferences, withoutZeroRates, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { gradeQueries, gradeResponse, gradeReviewFor, gradeReviewLabels, referenceRows, sheetReferences, titledFor, withoutZeroRates, type MasterStudent, type SalaryBasis, type Suggestions } from "@/lib/payroll-reference";
+import { blankRates, monthDrafts, monthSheet, type MonthSheet } from "@/lib/payroll-month-import";
 import { melbourneHourDate } from "@/lib/monthly-hour-period";
 import type { JiaowubaoCompletedLessonFeed } from "./jiaowubao-completed-month-evidence";
 import type { PayrollDisplayRow, PayrollRow } from "./operations-client";
@@ -258,11 +259,15 @@ function termChanges(draft: SheetDraft, basis?: Suggestions) {
   if (!draft.tier && basis.tier) fields.tier = basis.tier;
   return fields;
 }
+function rateChanges(group: Group, draft: SheetDraft, basis: Suggestions): Partial<SheetDraft> {
+  if (basis.rate !== undefined) return { rate: String(basis.rate) };
+  return blankRates(group.detail, draft.detailRates, Boolean(group.row?.hourAdjustment), (sourceKey) => basis.rates.get(sourceKey));
+}
 function applySuggestion(group: Group, draft: SheetDraft) {
   if (!group.suggestion) return;
   const basis = matchingTerms(draft, group.suggestion);
   const fields = termChanges(draft, basis);
-  if ((draft.currency || fields.currency) && !draft.rate && basis?.rate !== undefined) fields.rate = String(basis.rate);
+  if ((draft.currency || fields.currency) && !draft.rate && basis) Object.assign(fields, rateChanges(group, draft, basis));
   const annotations = gradeChanges(group, draft, group.suggestion);
   if (annotations) fields.annotations = annotations;
   return Object.keys(fields).length ? fields : undefined;
@@ -282,6 +287,28 @@ function gradeChanges(group: Group, draft: SheetDraft, basis: Suggestions) {
   return changed ? annotations : undefined;
 }
 
+// One locked or unresolved teacher would reject the whole batch on save.
+function canFill({ row, draft, teacherId }: Group, { history, feed }: Pick<Props, "history" | "feed">) {
+  if (!draft || !teacherId || !row?.viewKey || row.paymentReviewOnly || row.status === "已锁定") return false;
+  return !history.some((item, i) => i !== row.sourceIndex && (item.id === row.id || (item.teacherId === teacherId && item.month === feed.month)));
+}
+/** A saved region that disagrees, or saved bank details without a region, needs a person first. */
+function regionUnclear(draft: SheetDraft, currency: Suggestions["currency"]) {
+  if (!currency) return false;
+  return draft.currency ? draft.currency !== currency : Boolean(draft.bankAccount || draft.bankBsb || draft.bankName);
+}
+/** Every blank the references can fill, as unsaved drafts for one review. */
+function suggestedDrafts(groups: Group[], props: Pick<Props, "history" | "feed">): Drafts {
+  const drafts: Drafts = new Map();
+  for (const group of groups) {
+    if (!group.draft || !canFill(group, props) || regionUnclear(group.draft, group.suggestion?.currency)) continue;
+    const fields = applySuggestion(group, group.draft);
+    const bank = previousBank(group, { ...group.draft, ...fields });
+    if (fields || bank) drafts.set(group.id, { ...group.draft, ...fields, ...bank } as SheetDraft);
+  }
+  return drafts;
+}
+
 function NameCell({ number, draft, group, span, update, dirty, issues, actions }: {
   number: number; draft: SheetDraft | null; group: Group; span: number; update: Update; dirty: boolean; issues: string[]; actions: ReactNode;
 }) {
@@ -292,7 +319,7 @@ function NameCell({ number, draft, group, span, update, dirty, issues, actions }
       (teacherName) => update({ teacherName }), issues.includes("name"))} /> : <strong>{group.name}</strong>}</div>
     <div className={styles.status}><span className={issues.length && !dirty ? styles.missing : undefined} title={issues.map((key) => issueLabels[key as keyof typeof issueLabels]).join("、")}>{gridStatus(group.row, dirty, issues)}</span>{actions}
       {reference && <button type="button" className="text-button" disabled={readOnly}
-        title="带入空白项，需核实后保存。全部学生逐项对应且上月同价才带入统一时薪。" onClick={() => update(reference)}>采用参考</button>}</div>
+        title="带入空白项，需核实后保存。全部学生都有参考价才带入默认时薪，不同价的学生单独带入。" onClick={() => update(reference)}>采用参考</button>}</div>
   </th>;
 }
 
@@ -460,7 +487,7 @@ function useReferences(month: string, source: string) {
   const [data, setData] = useState<{ source: string; basis: SalaryBasis }>();
   const [loading, setLoading] = useState(false);
   const [problem, setProblem] = useState("");
-  const load = async (file: File) => {
+  const load = async (file: File, fill: (sheet: MonthSheet) => void) => {
     setLoading(true);
     setProblem("");
     setData(undefined);
@@ -471,10 +498,11 @@ function useReferences(month: string, source: string) {
       const book = await readLocalXlsx(new Uint8Array(await file.arrayBuffer()), { limits: {
         maxArchiveBytes, maxTotalUncompressedBytes: 16 * 1024 * 1024, maxRowsPerWorksheet: 12000, maxCellsPerWorksheet: 160000,
       } });
-      const basis = referenceRows(month, book.worksheets[0].rows);
-      setData({ source, basis });
+      const { rows } = book.worksheets[0];
+      if (titledFor(month, rows[0])) fill(monthSheet(rows));
+      else setData({ source, basis: referenceRows(month, rows) });
     } catch {
-      setProblem("无法读取。请选上月完整薪资模板（.xlsx，6 MB 以内），首张表须含教师分区。");
+      setProblem("无法读取。请选本月或上月完整薪资表（.xlsx，6 MB 以内），首张表须含教师分区。");
     } finally { setLoading(false); }
   };
   return { basis: data?.source === source ? data.basis : undefined, loading, problem, load,
@@ -512,6 +540,35 @@ function useRoster(feed: Props["feed"], source: string) {
     failed: resolved && !result.grades, retry: () => setAttempt((n) => n + 1) };
 }
 
+function useFill(props: Props, groups: Group[] | null, setError: (text: string) => void, changePage: (n: number) => void) {
+  const { history, feed } = props;
+  const suggested = useMemo(() => suggestedDrafts(groups ?? [], { history, feed }), [groups, history, feed]);
+  const fill = (drafts: Drafts) => {
+    setError(drafts.size ? "" : "没有可带入的空白项。");
+    if (!drafts.size) return;
+    changePage(1);
+    props.setState({ stamp: props.stamp, edits: drafts });
+  };
+  const fillMonth = (sheet: MonthSheet) => {
+    const open = new Set(groups?.filter((group) => canFill(group, props)).map((group) => group.id));
+    fill(new Map([...monthDrafts(groups ?? [], sheet)].filter(([id]) => open.has(id))));
+  };
+  // A file read may finish after the month or view changed; only the sheet still on screen may receive it.
+  const receive = useRef<((sheet: MonthSheet) => void) | null>(null);
+  useEffect(() => {
+    receive.current = fillMonth;
+    return () => { receive.current = null; };
+  });
+  return { suggested, fill, receiveMonth: (sheet: MonthSheet) => receive.current?.(sheet) };
+}
+
+function useRates() {
+  const [aud, setAud] = useState("");
+  const [nzd, setNzd] = useState("");
+  const { rates, error: rateError } = rateInfo(aud, nzd);
+  return { aud, setAud, nzd, setNzd, rates, rateError };
+}
+
 function useSheet(props: Props) {
   const { feed, rows, teachers, history, students, state: { edits, stamp }, busy } = props;
   const source = JSON.stringify([feed.month, feed.revision, feed.projectionRevision, props.operator]);
@@ -520,15 +577,14 @@ function useSheet(props: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
   const [focus, setFocus] = useState<SheetFocus>();
-  const [aud, setAud] = useState("");
-  const [nzd, setNzd] = useState("");
+  const exchange = useRates();
+  const { rates } = exchange;
   const [page, setPage] = useState(1);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const groups = useMemo(() => prepareGroups({ feed, rows, teachers, history, students }, refs.basis, roster.grades),
     [feed, rows, teachers, history, students, refs.basis, roster.grades]);
   const list = groups ?? [];
-  const { rates, error: rateError } = rateInfo(aud, nzd);
   const stale = edits.size > 0 && stamp !== props.stamp;
   const blocked = busy || saving || stale || refs.loading;
   const { matched, visible } = sheetViews(list, edits, rates, query, filter, focus);
@@ -543,6 +599,8 @@ function useSheet(props: Props) {
     setError("");
     props.setState({ stamp: props.stamp, edits: new Map(edits).set(id, { ...draft, ...value }) });
   };
+  const { suggested, fill, receiveMonth } = useFill(props, groups, setError, changePage);
+  const importFile = (file: File) => refs.load(file, receiveMonth);
   const save = async () => {
     if (blocked || !edits.size || !feed.revision || !feed.projectionRevision) return;
     const version = { month: feed.month, sourceRevision: feed.revision, sourceProjectionRevision: feed.projectionRevision, teacherRevisions: feed.teacherRevisions, operator: props.operator };
@@ -557,8 +615,9 @@ function useSheet(props: Props) {
     }
   };
   const uses = (currency: string) => list.some((g) => (edits.get(g.id) ?? g.draft)?.currency === currency);
-  return { groups, edits, query, setQuery, matched, visible, changePage, filter, setFilter, aud, setAud, nzd, setNzd, uses,
-    save, refs, roster, error: error || refs.problem, saving, blocked, reset, stale, rates, rateError, displayed, current, pages, update };
+  return { groups, edits, query, setQuery, matched, visible, changePage, filter, setFilter, ...exchange, uses,
+    save, refs, roster, error: error || refs.problem, saving, blocked, reset, stale, displayed, current, pages, update,
+    suggested, fill, importFile };
 }
 
 function GradeStatus({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disabled: boolean }) {
@@ -568,6 +627,11 @@ function GradeStatus({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disa
     disabled={disabled} onClick={roster.retry}>重试</button></small>;
   return null;
 }
+function ApplyAll({ ctx, disabled }: { ctx: ReturnType<typeof useSheet>; disabled: boolean }) {
+  const { suggested, edits, fill } = ctx;
+  if (!suggested.size || edits.size) return null;
+  return <button type="button" className="secondary-button" disabled={disabled} onClick={() => fill(suggested)}>全部采用参考 ({suggested.size})</button>;
+}
 function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
   const file = useRef<HTMLInputElement>(null);
   const { refs, blocked, edits, groups } = ctx;
@@ -576,13 +640,14 @@ function ReferencePicker({ ctx }: { ctx: ReturnType<typeof useSheet> }) {
   const prices = groups?.reduce((n, group) => n + (group.suggestion?.rates.size ?? 0), 0) ?? 0;
   return <>
     <GradeStatus ctx={ctx} disabled={disabled} />
-    <input hidden ref={file} type="file" accept=".xlsx" aria-label="选择上月薪资表" onChange={(e) => {
+    <input hidden ref={file} type="file" accept=".xlsx" aria-label="选择薪资表" onChange={(e) => {
       const item = e.target.files?.[0];
       e.target.value = "";
-      if (item && !disabled) void refs.load(item);
+      if (item && !disabled) void ctx.importFile(item);
     }} />
-    <button type="button" disabled={disabled} className="text-button" title="本机匹配上月薪资表，不上传文件或导入银行资料"
-      onClick={() => file.current?.click()}>{refs.loading ? "正在匹配…" : refs.basis ? "更换上月表" : "参考上月表"}</button>
+    <button type="button" disabled={disabled} className="secondary-button" title="本月表：带入空白的地区、时薪、年级、分层和收款资料。上月表：仅作参考。文件不上传，核对后再保存。"
+      onClick={() => file.current?.click()}>{refs.loading ? "正在匹配…" : "导入薪资表"}</button>
+    <ApplyAll ctx={ctx} disabled={disabled} />
     {refs.basis && <button type="button" className="text-button" disabled={disabled} onClick={refs.clear}>移除参考</button>}
     {(refs.basis || matches > 0) && <small role="status">{matches} 位有地区参考，{prices} 条有时薪参考</small>}
   </>;
