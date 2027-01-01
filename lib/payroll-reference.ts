@@ -15,7 +15,9 @@ export type SalaryBasis = Map<string, Prior | null>;
 export type Suggestions = { bank?: ReturnType<typeof priorPayment>; currency?: Region; tier?: string; rate?: number; rates: Map<string, number>; grades: Map<string, string> };
 
 const key = (name: string) => name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
-const learnerKey = (name: string) => key(name.replace(/（关联待核对）$/u, ""));
+/** Payment labels after a name do not make a different teacher. */
+export const teacherKey = (name: string) => key(name.replace(/（(?:对公|支付宝)）\s*$/u, ""));
+export const learnerKey = (name: string) => key(name.replace(/（关联待核对）$/u, ""));
 type LessonIdentity = { displayStudentName: string | null; memberName: string | null; memberId: string; studentMatch: string; isTrial: boolean };
 export function gradeQueries(lessons: readonly LessonIdentity[]) {
   const pupils = new Map<string, { name: string; original: string; member: string }>();
@@ -72,38 +74,48 @@ function previous(month: string) {
   date.setUTCMonth(date.getUTCMonth() - 1);
   return date.toISOString().slice(0, 7);
 }
-function clean(value: unknown, max: number) {
+export function clean(value: unknown, max: number) {
   if (typeof value !== "string") return;
   const text = value.trim();
   if (text && text.length <= max && !/^(?:[=+@-]|未知|待核|待确认|缺少数据|未填|unknown|n\/?a$|教务宝已消课|教师薪资)/iu.test(text)) return text;
 }
-function value(row: XlsxRow, column: number) {
+export function value(row: XlsxRow, column: number) {
   const cell = row.cells.find((c) => c.column === column);
   return cell?.formula === undefined && (cell?.type === "string" || cell?.type === "number") ? cell.value : null;
 }
-function header(row: XlsxRow) {
+export function header(row: XlsxRow) {
   return value(row, 1) === "序号" && ["教师姓名", "Teacher Name"].includes(String(value(row, 2)))
     && value(row, 3) === "学生姓名" && value(row, 5) === "课时费单价（小时）";
 }
-const sections = new Map<string, Region>([["国内教师薪资", "CNY"], ["澳洲教师薪资", "AUD"], ["新西兰教师薪资", "NZD"]]);
+export const sections = new Map<string, Region>([["国内教师薪资", "CNY"], ["澳洲教师薪资", "AUD"], ["新西兰教师薪资", "NZD"]]);
 
-function validatePeriod(month: string, row?: XlsxRow) {
-  const [y, m] = previous(month).split("-");
+/** The first cell names the month. Mid-month drafts carry a longer title and never match. */
+export function titledFor(month: string, row?: XlsxRow) {
+  const [y, m] = month.split("-");
   const title = row && value(row, 1);
-  if (title !== `${y}年${Number(m)}月薪资统计表` && title !== `${y}年${m}月薪资统计表`) throw new Error("请选择上月完整的教师薪资表。");
+  return title === `${y}年${Number(m)}月薪资统计表` || title === `${y}年${m}月薪资统计表`;
 }
-function pendingTeacher(row: XlsxRow) {
+function validatePeriod(month: string, row?: XlsxRow) {
+  if (!titledFor(previous(month), row)) throw new Error("请选择上月完整的教师薪资表。");
+}
+export function pendingTeacher(row: XlsxRow) {
   return value(row, 8) === "待锁定" || /上月参考|地区或来源待核对|待核对，未计入工资/u.test(String(value(row, 13)));
+}
+/** A named row that cannot be read may still be a second record, so that name gets no reference. */
+function blockName(row: XlsxRow, history: SalaryBasis) {
+  const name = clean(value(row, 2), 100);
+  if (name) history.set(teacherKey(name), null);
+  return null;
 }
 function teacherStart(row: XlsxRow, region: Region | undefined, history: SalaryBasis) {
   const name = clean(value(row, 2), 100);
-  if (!name || !clean(value(row, 3), 200) || typeof value(row, 4) !== "number") return null;
-  const id = key(name);
+  if (!name || !clean(value(row, 3), 200) || typeof value(row, 4) !== "number") return blockName(row, history);
+  const id = teacherKey(name);
   const teacher = !region || history.has(id) || pendingTeacher(row) ? null : { currency: region, tier: clean(value(row, 10), 80), pairs: new Map() };
   history.set(id, teacher);
   return teacher;
 }
-function rateValue(row: XlsxRow) {
+export function rateValue(row: XlsxRow) {
   const rate = value(row, 5), hours = value(row, 4);
   if (typeof rate !== "number" || (rate !== 0 && !validSheetRate(String(rate))) || typeof hours !== "number" || hours <= 0) return null;
   if (value(row, 6) === "待锁定" || /待核|上月参考/u.test(String(value(row, 13)))) return null;
@@ -117,20 +129,38 @@ function addPair(row: XlsxRow, teacher: Prior | null) {
   teacher.pairs.set(id, teacher.pairs.has(id) ? null : rateValue(row));
   return teacher;
 }
-function continuation(row: XlsxRow) {
+export function continuation(row: XlsxRow) {
   return row.cells.every((c) => c.column > 2 || (c.formula === undefined && c.value == null));
+}
+/** A number typed as text is still a teacher row, not a section title. */
+export const numberText = (label: string) => /^\s*-?\d+(?:\.\d+)?\s*$/u.test(label);
+/** A repeated header or a text number continues the section. Later names under any other label only count as conflicts. */
+function afterLabel(label: string, row: XlsxRow, current: Region | undefined, history: SalaryBasis) {
+  if (header(row)) return current;
+  blockName(row, history);
+  return numberText(label) ? current : undefined;
 }
 function readRegion(rows: readonly XlsxRow[], start: number, region: Region | undefined, history: SalaryBasis) {
   let teacher: Prior | null = null;
-  let index = start;
+  let index = start, current = region;
   for (; index < rows.length; index++) {
     const row = rows[index], label = value(row, 1);
-    if (typeof label === "string") break;
-    if (typeof label === "number") teacher = teacherStart(row, region, history);
-    else if (!continuation(row)) teacher = null;
+    if (typeof label === "string") {
+      if (sections.has(label) || /员工薪资|本月总计/u.test(label)) break;
+      teacher = null;
+      current = afterLabel(label, row, current, history);
+      continue;
+    }
+    if (typeof label === "number") teacher = teacherStart(row, current, history);
+    else if (!continuation(row)) teacher = blockName(row, history);
     teacher = addPair(row, teacher);
   }
   return index;
+}
+
+function openSection(region: Region, next: XlsxRow | undefined, seen: Set<Region>) {
+  if (seen.has(region) || !next || !header(next)) throw new Error("教师薪资表分区或表头不符。");
+  seen.add(region);
 }
 
 // Read only teacher sections. Never propagate old draft terms, employee rows, bank details or cached formula results.
@@ -142,12 +172,9 @@ export function referenceRows(month: string, rows: readonly XlsxRow[]): SalaryBa
     const label = String(value(rows[i], 1));
     if (/员工薪资|本月总计/u.test(label)) break;
     const region = sections.get(label);
-    if (!region && !label.startsWith("待核")) continue;
-    if (region) {
-      if (seen.has(region) || !rows[i + 1] || !header(rows[i + 1])) throw new Error("教师薪资表分区或表头不符。");
-      seen.add(region);
-    }
-    i = readRegion(rows, i + 2, region, history) - 1;
+    if (region) openSection(region, rows[i + 1], seen);
+    // Names outside a teacher section are read too, but only as conflicts.
+    i = readRegion(rows, region ? i + 2 : i, region, history) - 1;
   }
   if (!seen.size || !history.size) throw new Error("上月表中没有可参考的教师分区。");
   return history;
@@ -164,10 +191,15 @@ function uniqueBy<T>(items: readonly T[], getKey: (item: T) => string) {
 function priorLocked(saved?: History | null) {
   return saved?.status === "已锁定" && saved.lockedBy && saved.lockedAt && saved.currency ? saved : undefined;
 }
+export function accountNumber(text?: string) {
+  // A BSB typed in the account column must stay missing.
+  return text && /^\d(?:[ -]?\d){4,}$/u.test(text) && /[1-9]/u.test(text) && !/^\d{3}[ -]\d{3}$/u.test(text) ? text : undefined;
+}
 function priorPayment(row: History | undefined, name: string) {
   if (row?.source !== "jiaowubao-completed-lessons" || !row.teacherName || key(row.teacherName) !== key(name)
-    || !row.bankAccount || !completeBank(row)) return;
-  const bankAccount = row.bankAccount;
+    || !completeBank(row)) return;
+  const bankAccount = accountNumber(row.bankAccount?.trim());
+  if (!bankAccount) return;
   return row.currency === "AUD" ? { bankAccount, bankBsb: row.bankBsb } : { bankAccount, bankName: row.bankName };
 }
 function conflicting(locked?: History, file?: Prior) {
@@ -257,12 +289,12 @@ export function sheetReferences(month: string, groups: Target[], history: Histor
   roster?: ReadonlyMap<string, string>) {
   const prior = previous(month);
   const previousRows = uniqueBy(history.filter((r) => r.month === prior), (r) => r.teacherId);
-  const names = uniqueBy(groups, (group) => key(group.name));
+  const names = uniqueBy(groups, (group) => teacherKey(group.name));
   const blocked = ambiguousNames(groups, students);
   const result = new Map<string, Suggestions>();
   for (const group of groups) {
     if (!group.teacherId || group.id !== `internal:${group.teacherId}`) continue;
-    const name = key(group.name);
+    const name = teacherKey(group.name);
     const terms = teacherTerms(previousRows.get(group.teacherId), names.get(name) ? file?.get(name) : undefined);
     const hints = suggest(group, terms, roster, blocked);
     if (group.detail.some((item) => !item.excluded) && (hints.currency || hints.grades.size)) result.set(group.id, hints);

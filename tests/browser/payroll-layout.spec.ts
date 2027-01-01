@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { crc32 } from "node:zlib";
 
 const month = "2026-09";
 const entities = ["students", "teachers", "tasks", "bookings", "courses", "lpItems", "operations", "renewals", "payroll", "messages", "files", "audit"];
@@ -126,3 +127,107 @@ for (const [name, width, height, hasTouch] of [["desktop", 1185, 726, false], ["
   });
   });
 }
+
+function storedZip(files: Record<string, string>) {
+  const locals: Buffer[] = [], central: Buffer[] = [];
+  let offset = 0;
+  for (const [path, text] of Object.entries(files)) {
+    const name = Buffer.from(path), data = Buffer.from(text);
+    const shared = Buffer.alloc(26);
+    shared.writeUInt16LE(20, 0);
+    shared.writeUInt32LE(crc32(data), 10);
+    shared.writeUInt32LE(data.length, 14);
+    shared.writeUInt32LE(data.length, 18);
+    shared.writeUInt16LE(name.length, 22);
+    const tail = Buffer.alloc(14);
+    tail.writeUInt32LE(offset, 10);
+    const local = Buffer.concat([Buffer.from("PK\x03\x04"), shared, name, data]);
+    locals.push(local);
+    central.push(Buffer.concat([Buffer.from("PK\x01\x02\x14\x00"), shared, tail, name]));
+    offset += local.length;
+  }
+  const end = Buffer.alloc(18);
+  end.writeUInt16LE(central.length, 4);
+  end.writeUInt16LE(central.length, 6);
+  end.writeUInt32LE(Buffer.concat(central).length, 8);
+  end.writeUInt32LE(offset, 12);
+  return Buffer.concat([...locals, ...central, Buffer.from("PK\x05\x06"), end]);
+}
+
+function workbook(rows: (string | number | null)[][]) {
+  const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main", rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const packageRel = "http://schemas.openxmlformats.org/package/2006/relationships";
+  const cells = rows.map((row, i) => `<row r="${i + 1}">${row.map((value, c) => {
+    const at = `${String.fromCharCode(65 + c)}${i + 1}`;
+    return value === null ? "" : typeof value === "number" ? `<c r="${at}"><v>${value}</v></c>` : `<c r="${at}" t="inlineStr"><is><t>${value}</t></is></c>`;
+  }).join("")}</row>`).join("");
+  return storedZip({
+    "[Content_Types].xml": `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`,
+    "_rels/.rels": `<?xml version="1.0"?><Relationships xmlns="${packageRel}"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="Sheet1" sheetId="1" r:id="r1"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships xmlns="${packageRel}"><Relationship Id="r1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet xmlns="${main}"><sheetData>${cells}</sheetData></worksheet>`,
+  });
+}
+
+const headings = ["序号", "教师姓名", "学生姓名", "课时（小时）", "课时费单价（小时）", "合计（澳币刀）", "老师总课时（小时）", "老师总薪资（澳币刀）", "老师薪资备注", null, "BSB", "ACC", null];
+const upload = (page: Page, buffer: Buffer) =>
+  page.getByLabel("选择薪资表").setInputFiles({ name: "sheet.xlsx", mimeType: "application/octet-stream", buffer });
+
+test("one finished monthly sheet fills every matched teacher without saving", async ({ page }) => {
+  const errors = await openPayroll(page);
+  const teacher = (no: number, student: number, rate: number) => [no, `Synthetic Teacher ${student}`, `Synthetic Student ${student}`, 1, rate, null, null, null, "Year8", "$40", "001-234", "00112233"];
+  const buffer = workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings,
+    teacher(1, 0, 40), [null, null, "Synthetic Student 14", 1, 45, null, null, null, "Year9"], teacher(2, 2, 50)]);
+  await upload(page, buffer);
+  await expect(page.getByRole("button", { name: "保存修改 (2)" })).toBeEnabled();
+  const grid = page.getByRole("region", { name: "薪资明细，可横向滚动" });
+  const first = grid.locator('tbody[aria-label="Synthetic Teacher 0"]');
+  await expect(first.getByLabel("本月时薪", { exact: true })).toHaveValue("40");
+  await expect(first.getByLabel("Synthetic Student 14 明细时薪", { exact: true })).toHaveValue("45");
+  await expect(first.getByLabel("Synthetic Student 14 年级", { exact: true })).toHaveValue("Year9");
+  await expect(first.getByLabel("收款账号", { exact: true })).toHaveValue("00112233");
+  await expect(first).toContainText("85.00");
+  await page.getByRole("button", { name: "放弃修改" }).click();
+  await expect(first.getByLabel("本月时薪", { exact: true })).toHaveValue("");
+  expect(errors).toEqual([]);
+});
+
+test("a file that finishes reading after the view changed fills nothing", async ({ page }) => {
+  const errors = await openPayroll(page);
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      await new Promise<void>((resolve) => window.addEventListener("finish-read", () => resolve(), { once: true }));
+      document.body.dataset.read = "done";
+      return read.call(this);
+    };
+  });
+  await upload(page, workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings, [1, "Synthetic Teacher 2", "Synthetic Student 2", 1, 50]]));
+  await expect(page.getByRole("button", { name: "正在匹配…" })).toBeVisible();
+  const views = page.getByRole("group", { name: "薪资视图" });
+  await views.getByRole("button", { name: "审核与同步" }).click();
+  await expect(page.locator(".payroll-summary")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-read")));
+  await expect(page.locator("body")).toHaveAttribute("data-read", "done");
+  await page.waitForTimeout(500);
+  await expect(views.getByRole("button", { name: "工作表" })).toBeEnabled();
+  await views.getByRole("button", { name: "工作表" }).click();
+  await expect(page.getByRole("button", { name: "导入薪资表" })).toBeEnabled();
+  await expect(page.locator('tbody[aria-label="Synthetic Teacher 2"]').getByLabel("本月时薪", { exact: true })).toHaveValue("");
+  expect(errors).toEqual([]);
+});
+
+test("all references apply at once and keep different student rates", async ({ page }) => {
+  const errors = await openPayroll(page);
+  await upload(page, workbook([["2026年8月薪资统计表"], ["澳洲教师薪资"], headings,
+    [1, "Synthetic Teacher 0", "Synthetic Student 0", 1, 40], [null, null, "Synthetic Student 14", 1, 60], [2, "Synthetic Teacher 2", "Synthetic Student 2", 1, 50]]));
+  await page.getByRole("button", { name: "全部采用参考 (2)" }).click();
+  await expect(page.getByRole("button", { name: "保存修改 (2)" })).toBeEnabled();
+  const first = page.locator('tbody[aria-label="Synthetic Teacher 0"]');
+  await expect(first.getByLabel("本月时薪", { exact: true })).toHaveValue("40");
+  await expect(first.getByLabel("Synthetic Student 14 明细时薪", { exact: true })).toHaveValue("60");
+  await expect(first).toContainText("100.00");
+  await expect(page.locator('tbody[aria-label="Synthetic Teacher 2"]').getByLabel("本月时薪", { exact: true })).toHaveValue("50");
+  expect(errors).toEqual([]);
+});

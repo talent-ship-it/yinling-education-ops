@@ -629,7 +629,10 @@ function parseCell(
   }
   if (rawType !== "n") fail("invalid_cell", "XLSX 单元格类型不受支持。");
   if (rawValue === undefined) {
-    if (formula !== undefined || Object.keys(cell).length <= 3) return { ...base, type: "blank" as const, value: null };
+    // Attributes alone, including an explicit t="n", still describe an empty styled cell.
+    const empty = Object.entries(cell).every(([name, item]) => name.startsWith("@_") || (name === "#text" && !String(item).trim())
+      || name === "f");
+    if (empty) return { ...base, type: "blank" as const, value: null };
     fail("invalid_cell", "数值单元格缺少 v 值。");
   }
   const normalisedValue = rawValue.trim();

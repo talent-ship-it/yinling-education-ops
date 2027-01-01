@@ -236,6 +236,18 @@ test("shared formula followers cannot supply cached rates to the next payroll mo
   }
 });
 
+test("an empty styled cell may declare its numeric type, but unexpected content without a value is rejected", () => {
+  const sheet1 = (content: string) => makeZip(validWorkbookEntries({
+    sheet1: `<worksheet><sheetData><row r="1">${content}</row></sheetData></worksheet>`,
+  }));
+  const [cell] = readXlsx(sheet1('<c r="A1" s="1" t="n"/>')).worksheets[1].rows[0].cells;
+  assert.deepEqual([cell.type, cell.value], ["blank", null]);
+  for (const content of ['<is><t>5</t></is>', '<f>1+1</f><is><t>5</t></is>', '<f>1+1</f>5',
+    '<f>1</f><v><bad/></v>', '<f>1</f><v>1</v><v>2</v>']) {
+    assert.throws(() => readXlsx(sheet1(`<c r="A1">${content}</c>`)), errorCode("invalid_cell"));
+  }
+});
+
 test("local worksheet reads deflated data with the same validation and size limits", async () => {
   const { readLocalXlsx } = await import("../lib/xlsx-reader");
   const inputs = validWorkbookEntries().map((p) => ({ ...p, compression: "deflate" as const }));
