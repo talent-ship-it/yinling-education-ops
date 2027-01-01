@@ -193,6 +193,28 @@ test("one finished monthly sheet fills every matched teacher without saving", as
   expect(errors).toEqual([]);
 });
 
+test("last month rereads the roster and the import fills only its blank grades", async ({ page }) => {
+  let reads = 0;
+  await page.route("**/api/payroll/grades", (route) => {
+    reads += 1;
+    const { month: asked, pupils } = route.request().postDataJSON();
+    return route.fulfill({ json: { month: asked, grades: pupils.map(() => "Year7"), reviews: pupils.map(() => []) } });
+  });
+  const errors = await openPayroll(page);
+  await expect(page.getByText(/^腾讯年级/)).toBeVisible();
+  const before = reads;
+  await page.getByRole("button", { name: "重新读取" }).click();
+  await expect.poll(() => reads).toBe(before + 1);
+  await expect(page.getByRole("button", { name: "导入薪资表" })).toBeEnabled();
+  await upload(page, workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings,
+    [1, "Synthetic Teacher 0", "Synthetic Student 0", 1, 40, null, null, null, "Year8"], [null, null, "Synthetic Student 14", 1, 45]]));
+  const first = page.locator('tbody[aria-label="Synthetic Teacher 0"]');
+  await expect(first.getByLabel("Synthetic Student 0 年级", { exact: true })).toHaveValue("Year8");
+  await expect(first.getByLabel("Synthetic Student 14 年级", { exact: true })).toHaveValue("Year7");
+  await expect(page.locator('tbody[aria-label="Synthetic Teacher 2"]').getByLabel("Synthetic Student 2 年级", { exact: true })).toHaveValue("Year7");
+  expect(errors).toEqual([]);
+});
+
 test("a file that finishes reading after the view changed fills nothing", async ({ page }) => {
   const errors = await openPayroll(page);
   await page.evaluate(() => {

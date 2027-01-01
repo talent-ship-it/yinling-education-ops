@@ -1,4 +1,5 @@
 import type { XlsxRow } from "./xlsx-reader";
+import { lessonLearner } from "./payroll-complete-hours";
 import { completeBank, validSheetRate } from "./payroll-sheet-editor";
 import type { SalaryPreview } from "./payroll-export";
 
@@ -18,16 +19,30 @@ const key = (name: string) => name.normalize("NFKC").trim().replace(/\s+/gu, " "
 /** Payment labels after a name do not make a different teacher. */
 export const teacherKey = (name: string) => key(name.replace(/（(?:对公|支付宝)）\s*$/u, ""));
 export const learnerKey = (name: string) => key(name.replace(/（关联待核对）$/u, ""));
-type LessonIdentity = { displayStudentName: string | null; memberName: string | null; memberId: string; studentMatch: string; isTrial: boolean };
+type LessonIdentity = { displayStudentName: string | null; memberName: string | null; memberId: string; studentMatch: string; isTrial: boolean; courseTitle?: string | null };
+function clearName(value: string | null | undefined): value is string {
+  return Boolean(value) && !/试听|共享|、/u.test(value!);
+}
+type GradePupil = { name: string; original: string; member: string; shared?: boolean };
+function gradePupil(lesson: LessonIdentity, learner: ReturnType<typeof lessonLearner>): GradePupil | undefined {
+  const { displayStudentName: name, memberName: original, memberId: member } = lesson;
+  if (!clearName(name) || !original || !member || lesson.studentMatch === "ambiguous") return;
+  // A shared trial account carries many children, so its number proves nothing.
+  if (learner.shared) return { name: learner.name, original: name, member: "trial", shared: true };
+  if (lesson.studentMatch === "trial_course_title" || !clearName(original)) return;
+  return { name: learner.trial ? learner.name : name, original, member };
+}
 export function gradeQueries(lessons: readonly LessonIdentity[]) {
-  const pupils = new Map<string, { name: string; original: string; member: string }>();
+  const pupils = new Map<string, GradePupil>();
+  const unclear = new Set<string>();
   for (const lesson of lessons) {
-    const { displayStudentName: name, memberName: original, memberId: member } = lesson;
-    if (!name || !original || !member || lesson.isTrial || ["ambiguous", "trial_course_title"].includes(lesson.studentMatch)) continue;
-    if (/试听|共享|、/u.test(name + original)) continue;
-    pupils.set(JSON.stringify([name, original, member]), { name, original, member });
+    const learner = lessonLearner(lesson);
+    const pupil = gradePupil(lesson, learner);
+    if (pupil) pupils.set(JSON.stringify([pupil.name, pupil.original, pupil.member, pupil.shared]), pupil);
+    // Trial rows are looked up by label, so one unclear lesson makes that label unusable.
+    else if (learner.trial) unclear.add(key(learner.name));
   }
-  return [...pupils.values()];
+  return [...pupils.values()].filter((pupil) => !unclear.has(key(pupil.name)));
 }
 export function gradeResponse(month: string, pupils: ReturnType<typeof gradeQueries>, data: { month?: string; grades?: unknown }) {
   const values = data?.grades;
@@ -69,7 +84,7 @@ export function gradeReviewFor(name: string, reviews?: ReadonlyMap<string, strin
   return reviews?.get(learnerKey(name));
 }
 
-function previous(month: string) {
+export function previous(month: string) {
   const date = new Date(`${month}-01T00:00:00Z`);
   date.setUTCMonth(date.getUTCMonth() - 1);
   return date.toISOString().slice(0, 7);
@@ -257,21 +272,33 @@ function candidate(row: Learner, children: Map<string, Learner | null>, blocked:
   return !row.trial && !row.ambiguous && !blocked.has(name) && children.get(name) === row
     && !/、|试听|待核对姓名|未分配|共享/u.test(name);
 }
+/** A trial may show its grade for reference; prices still need a confirmed learner. */
+function gradeCandidate(row: Learner, children: Map<string, Learner | null>, blocked: ReadonlySet<string>) {
+  if (row.trial) return /\(试听\)$/u.test(learnerKey(row.name)) && !/、/u.test(row.name);
+  return candidate(row, children, blocked);
+}
 function uniformRate(rates: Map<string, number>, count: number, file?: Prior) {
   if (rates.size !== count || new Set(rates.values()).size !== 1) return;
   const [rate] = rates.values();
   if (file && [...file.pairs.values()].some((value) => value !== rate)) return;
   return rate;
 }
+function rosterGrades(active: Learner[], children: Map<string, Learner | null>, roster: ReadonlyMap<string, string> | undefined, blocked: ReadonlySet<string>) {
+  const grades = new Map<string, string>();
+  for (const item of active) {
+    const grade = clean(roster?.get(learnerKey(item.name)), 48);
+    if (item.sourceKey && grade && gradeCandidate(item, children, blocked)) grades.set(item.sourceKey, grade);
+  }
+  return grades;
+}
 function suggest(group: Target, terms: ReturnType<typeof teacherTerms>, roster: ReadonlyMap<string, string> | undefined, blocked: ReadonlySet<string>) {
   const { currency, tier } = terms;
-  const grades = new Map<string, string>(), rates = new Map<string, number>();
+  const rates = new Map<string, number>();
   const active = group.detail.filter((item) => !item.excluded);
   const children = uniqueBy(group.detail, (d) => learnerKey(d.name));
+  const grades = rosterGrades(active, children, roster, blocked);
   for (const item of active) {
     if (!item.sourceKey || !candidate(item, children, blocked)) continue;
-    const grade = clean(roster?.get(learnerKey(item.name)), 48);
-    if (grade) grades.set(item.sourceKey, grade);
     const rate = rateFor(item, terms);
     if (currency && (rate || (rate === 0 && group.testAccount))) rates.set(item.sourceKey, rate);
   }

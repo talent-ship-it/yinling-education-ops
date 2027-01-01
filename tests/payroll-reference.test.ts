@@ -68,6 +68,11 @@ test("only the current roster supplies a grade, never the local student snapshot
   for (const changed of [{ trial: true }, { excluded: true }, { ambiguous: true }]) {
     assert.equal(hint([{ ...record, ...changed }], live), undefined);
   }
+  const trial = { ...record, name: "Student A（试听）（关联待核对）", trial: true, ambiguous: true };
+  const own = new Map([["student a(试听)", "Year 5"]]);
+  assert.equal(hint([trial], own), "Year 5");
+  assert.equal(hint([trial], live), undefined);
+  assert.equal(hint([{ ...trial, excluded: true }], own), undefined);
 });
 
 test("incomplete prior prices keep exact pair hints but cannot establish a uniform teacher rate", () => {

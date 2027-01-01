@@ -23,7 +23,7 @@ function payment(row: XlsxRow, currency: Currency): Terms {
 function gradeOf(row: XlsxRow) {
   const cell = value(row, 9);
   // Later lines only say where the grade came from.
-  const grade = typeof cell === "string" ? clean(cell.split("\n")[0], 48) : undefined;
+  const grade = typeof cell === "string" || typeof cell === "number" ? clean(String(cell).split("\n")[0], 48) : undefined;
   return grade && !/不分年级|^同\s*\d+\s*月|待核|测试账号/u.test(grade) ? grade : undefined;
 }
 function addLine(row: XlsxRow, teacher: MonthTeacher) {

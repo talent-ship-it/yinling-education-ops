@@ -34,13 +34,20 @@ function learnerKey(lesson: Lesson, shared: boolean) {
   return lesson.studentId ?? JSON.stringify([lesson.branchId, lesson.memberId]);
 }
 
-function studentIdentity(lesson: Lesson) {
+type NamedLesson = Pick<Lesson, "memberName" | "memberId" | "displayStudentName" | "isTrial"> & { courseTitle?: string | null };
+/** The one source of the worksheet's student label, also used to look up grades. */
+export function lessonLearner(lesson: NamedLesson) {
   const shared = Boolean(isJiaowubaoSharedTrialAccountLabel(lesson.memberName));
   const candidate = lesson.displayStudentName?.trim();
   const name = candidate && !isJiaowubaoSharedTrialAccountLabel(candidate)
     ? candidate : lesson.memberName ?? lesson.memberId;
   const trial = lesson.isTrial || shared || /试听|测试/u.test(lesson.courseTitle ?? "");
-  return { key: learnerKey(lesson, shared), name: `${name}${trial ? "（试听）" : ""}`, trial, issue: studentNameIssue(lesson, shared) };
+  return { shared, name: `${name}${trial ? "（试听）" : ""}`, trial };
+}
+
+function studentIdentity(lesson: Lesson) {
+  const { shared, name, trial } = lessonLearner(lesson);
+  return { key: learnerKey(lesson, shared), name, trial, issue: studentNameIssue(lesson, shared) };
 }
 
 function recordLearners(lessons: readonly Lesson[]) {
