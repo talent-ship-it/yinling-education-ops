@@ -108,6 +108,7 @@ import { findJiaowubaoAuthorityStatus } from "@/lib/jiaowubao-authority-status";
 import { observeInterfaceLocalization, translateInterfaceText } from "@/lib/interface-localization";
 import { branchBlockReason, currentBranchReview, payrollReviewRows, payrollTeachers, type PayrollBranchReview, type PayrollTeacher } from "@/lib/payroll-branch-review";
 import { payrollAdjustmentReview, payrollSettlement, type PayrollDetailRate, type PayrollHourAdjustment } from "@/lib/payroll-settlement";
+import { PayrollSaveUnconfirmed, savePayrollInBatches, staleReceiptError, withoutSaved } from "@/lib/payroll-save-batches";
 import { confirmedZeroRate, isTestAccountName, payrollSubtotal, salaryBlockReason, savedRateRange } from "@/lib/payroll-sheet-editor";
 import type { PayrollExportRow, SalaryAnnotation, SalaryRates, SalaryReview } from "@/lib/payroll-export";
 import type { SheetState } from "./payroll-sheet";
@@ -1698,6 +1699,24 @@ function useSharedState<T>(
     }
 
     let sentCommittedBaseline: SharedStateRow<T> | null = null;
+    const failedState = () => navigator.onLine ? "error" : "offline";
+    // Payroll keeps no local changes, so a poll may overtake the recovery read. Only ever move forward.
+    const settleWithoutRollback = (recovery: Awaited<ReturnType<typeof recoverSharedStateAfterUnknownWrite>>, error: unknown): SharedStateRow<T> => {
+      const recovered = recovery.outcome === "authoritative";
+      const sentVersion = sentCommittedBaseline?.version ?? versionRef.current;
+      if (recovered) applyRemote(recovery.row as RemoteStateRow<T>);
+      pendingWriteRef.current = false;
+      const confirmed = JSON.parse(committedRef.current) as T;
+      const advanced = versionRef.current > sentVersion;
+      if (advanced && matchesCommittedSharedPayload(entity, confirmed, next)) {
+        onSync("synced", `${entity} 保存回执丢失，但已由服务器权威状态确认`);
+        return { entity, payload: confirmed, version: versionRef.current, updated_at: "", updated_by: actor };
+      }
+      onSync(failedState(), `${entity} 保存结果不确定，请确认后重试`);
+      // Only an unchanged server version proves that nothing was saved.
+      if (recovered && !advanced) throw error;
+      throw new PayrollSaveUnconfirmed(error instanceof Error ? error.message : `${entity} 保存失败`, { cause: error });
+    };
     const queued = queueRef.current.then(async () => {
       const payload = next;
       const baseline: SharedStateRow<T> = {
@@ -1781,7 +1800,7 @@ function useSharedState<T>(
             version: versionRef.current,
           };
         }
-        const conflict = new Error(`${entity} 权威保存回执已过期，请刷新后重试`);
+        const conflict = staleReceiptError(entity);
         (conflict as Error & { sharedKnownConflict?: boolean }).sharedKnownConflict = true;
         onSync("conflict", `${entity} 收到过期保存回执，当前权威版本未被覆盖，请刷新后重试`);
         throw conflict;
@@ -1832,6 +1851,7 @@ function useSharedState<T>(
         fetchImpl: fetch,
         timeoutMs: SHARED_STATE_REQUEST_TIMEOUT_MS,
       });
+      if (!optimistic) return settleWithoutRollback(recovery, error);
       if (remoteGenerationRef.current !== recoveryGeneration) throw error;
       const recoveredRow = recovery.row as RemoteStateRow<T>;
       const matchesDesired = matchesCommittedSharedPayload(entity, recoveredRow.payload, next);
@@ -1847,7 +1867,7 @@ function useSharedState<T>(
         return recoveredRow;
       }
       onSync(
-        recovery.outcome === "authoritative" ? "error" : (navigator.onLine ? "error" : "offline"),
+        recovery.outcome === "authoritative" ? "error" : failedState(),
         `${entity} 保存结果不确定，已恢复服务器权威状态，请确认后重试`,
       );
       throw error;
@@ -2918,12 +2938,12 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   const commitPayroll = payrollShared.mutateAndCommit;
   const getCurrentPayrollState = payrollShared.getCurrentValue;
   const getCurrentPayrollVersion = payrollShared.getCurrentVersion;
-  const mutatePayrollAndCommit = useCallback((desired: SharedStateDesired<PayrollRow[]>, intent: "write" | "undo" = "write") => (
-    payrollWrites.commit(() => commitPayroll((current) => {
+  const mutatePayrollAndCommit = useCallback((desired: PayrollRow[] | ((current: PayrollRow[], attempt: number) => PayrollRow[]), intent: "write" | "undo" = "write") => (
+    payrollWrites.commit((attempt) => commitPayroll((current) => {
       const currentSummaryRows = current.filter((row): row is PayrollRow => !("kind" in row));
       const currentLedgerRows = current.filter((row): row is TeacherPayrollLedgerRow => "kind" in row);
       const nextSummaryRows = typeof desired === "function"
-        ? (desired as (current: PayrollRow[]) => PayrollRow[])(currentSummaryRows)
+        ? desired(currentSummaryRows, attempt)
         : desired;
       return [...nextSummaryRows, ...currentLedgerRows];
     }), intent).catch((error: unknown) => {
@@ -3303,6 +3323,22 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
   }, []);
   const [payrollAdvanced, setPayrollAdvanced] = useState(false);
   const [payrollSheetState, setPayrollSheetState] = useState<SheetState>({ stamp: "", edits: new Map() });
+  // Both outlive the worksheet, which unmounts when the user opens another section during a save.
+  const [payrollSheetSaving, setPayrollSheetSaving] = useState(false);
+  const [payrollSheetError, setPayrollSheetError] = useState({ month: "", text: "" });
+  const payrollSheetSentRef = useRef<{ attempt: number; version: number; rows: PayrollRow[]; part: SheetState["edits"]; stampAt: (version: number) => string } | null>(null);
+  useEffect(() => {
+    // A failed write may still have been saved. The next server rows decide it.
+    const sent = payrollSheetSentRef.current;
+    if (payrollSheetSaving || !sent || payrollShared.version <= sent.version) return;
+    payrollSheetSentRef.current = null;
+    if (!matchesCommittedSharedPayload("payroll", payroll, sent.rows)) return;
+    payrollWrites.confirm(sent.attempt);
+    const edits = withoutSaved(payrollSheetState.edits, sent.part);
+    if (payrollSheetState.stamp !== sent.stampAt(sent.version)) return;
+    setPayrollSheetState({ stamp: sent.stampAt(payrollShared.version), edits });
+    setPayrollSheetError(({ month }) => ({ month, text: edits.size ? `上一批已确认保存，其余 ${edits.size} 位未保存，请继续保存。` : "" }));
+  }, [payroll, payrollShared.version, payrollSheetSaving, payrollSheetState, payrollWrites]);
   const [payrollFilter, setPayrollFilter] = useState("all");
   const [payrollCurrency, setPayrollCurrency] = useState("all");
   const [payrollMonthSelection, setPayrollMonthSelection] = useState("");
@@ -10592,18 +10628,40 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
     const sheetDirty = payrollSheetState.edits.size > 0;
     const sheetFeed = jiaowubaoCompletedLessonFeed?.state === "complete" && jiaowubaoCompletedLessonFeed.month === activePayrollMonth
       ? jiaowubaoCompletedLessonFeed : null;
-    const sheetStamp = JSON.stringify([activePayrollMonth, payrollShared.version, jiaowubaoCompletedLessonFeed?.revision,
+    const sheetStampAt = (version: number) => JSON.stringify([activePayrollMonth, version, jiaowubaoCompletedLessonFeed?.revision,
       jiaowubaoCompletedLessonFeed?.projectionRevision, sessionOperator]);
-    const savePayrollSheet = async (change: (rows: PayrollRow[]) => PayrollRow[]) => {
-      if (!canViewPayroll || !sheetDirty || sheetStamp !== payrollSheetState.stamp || !payrollWrites.ready()
-        || jiaowubaoCompletedLessonExportRunRef.current || getCurrentPayrollVersion() !== payrollShared.version
-        || JSON.stringify(getCurrentPayrollState()) !== JSON.stringify(payrollState)) {
-        throw new Error("薪资资料已更新或保存未完成，请核对后重试。");
+    const sheetStamp = sheetStampAt(payrollShared.version);
+    const showSheetError = (text: string) => setPayrollSheetError({ month: activePayrollMonth, text });
+    const canSaveSheet = () => canViewPayroll && sheetDirty && !payrollSheetSaving && sheetStamp === payrollSheetState.stamp && payrollWrites.idle()
+      && !jiaowubaoCompletedLessonExportRunRef.current && getCurrentPayrollVersion() === payrollShared.version
+      && JSON.stringify(getCurrentPayrollState()) === JSON.stringify(payrollState);
+    const savePayrollSheet = async (change: (rows: PayrollRow[], part: SheetState["edits"]) => PayrollRow[]) => {
+      if (!canSaveSheet()) throw new Error("薪资资料已更新或保存未完成，请核对后重试。");
+      setPayrollSheetSaving(true);
+      showSheetError("");
+      try {
+        // After an unconfirmed write, retry only from the exact rows the server holds now.
+        if (!payrollWrites.ready()) await loadCommittedPayrollForExport(fetch, payrollShared.version, payrollState)
+          .catch(() => { throw new Error("上一次保存的结果仍在确认，修改已保留，请稍后再试。"); });
+        let expected = JSON.stringify(payroll);
+        let version = payrollShared.version;
+        await savePayrollInBatches(payrollSheetState.edits, async (part) => {
+          const receipt = await mutatePayrollAndCommit((current, attempt) => {
+            if (JSON.stringify(current) !== expected) throw new Error("薪资列表已变化，请重新核对。");
+            const rows = change(current, part);
+            payrollSheetSentRef.current = { attempt, version, rows, part, stampAt: sheetStampAt };
+            return rows;
+          });
+          payrollSheetSentRef.current = null;
+          expected = JSON.stringify(receipt.payload.filter((row) => !("kind" in row)));
+          version = receipt.version;
+        }, (part) => setPayrollSheetState((state) => ({ stamp: sheetStampAt(version), edits: withoutSaved(state.edits, part) })));
+      } catch (error) {
+        showSheetError(error instanceof Error ? error.message : "保存未完成，请重新核对。");
+        return;
+      } finally {
+        setPayrollSheetSaving(false);
       }
-      await mutatePayrollAndCommit((current) => {
-        if (JSON.stringify(current) !== JSON.stringify(payroll)) throw new Error("薪资列表已变化，请重新核对。");
-        return change(current);
-      });
       addAudit("保存教师薪资工作表", `${activePayrollMonth} · ${payrollSheetState.edits.size} 位教师`, "blue");
       notify("工作表已保存，锁定需另行确认");
     };
@@ -10693,7 +10751,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
           <div className="form-notice" role="alert">
             {sheetDirty && <span>未保存的修改仍在。重新读取同一版本的快照后可以继续编辑。</span>}
             <button type="button" className="text-button" onClick={() => setPayrollReadAttempt((n) => n + 1)}>重新读取快照</button>
-            {sheetDirty && <button type="button" className="text-button"
+            {sheetDirty && <button type="button" className="text-button" disabled={payrollSheetSaving}
               onClick={() => setPayrollSheetState({ stamp: "", edits: new Map() })}>放弃修改</button>}
           </div>
         )}
@@ -10702,6 +10760,7 @@ function OperationsWorkspace({ initialData, initialNixonUnlocked, initialOperato
             <PayrollSheet key={activePayrollMonth} feed={sheetFeed} rows={monthPayroll} teachers={payrollSourceTeachers}
               history={payroll} students={students}
               operator={sessionOperator} stamp={sheetStamp} state={payrollSheetState} setState={setPayrollSheetState}
+              saving={payrollSheetSaving} error={payrollSheetError.month === activePayrollMonth ? payrollSheetError.text : ""} setError={showSheetError}
               busy={jiaowubaoCompletedLessonExporting || jiaowubaoCompletedLessonSyncing || jiaowubaoCompletedLessonLoading || jiaowubaoCompletedLessonError || payrollUndoing}
               canExport={canExportSheet} exportSheet={confirmSheetExport} save={savePayrollSheet}
               edit={editPayrollTeacher} lock={lockPayrollRow} block={jiaowubaoPayrollLockBlockReason} />

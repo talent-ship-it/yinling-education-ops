@@ -3,11 +3,11 @@ import { crc32 } from "node:zlib";
 
 const month = "2026-09";
 const entities = ["students", "teachers", "tasks", "bookings", "courses", "lpItems", "operations", "renewals", "payroll", "messages", "files", "audit"];
-const teachers = Array.from({ length: 8 }, (_, index) => ({ id: `teacher-${index * 2}`, name: `Synthetic Teacher ${index * 2}`, initials: "ST", subjects: ["Y8 English"],
+const teacherList = (length: number) => Array.from({ length }, (_, index) => ({ id: `teacher-${index * 2}`, name: `Synthetic Teacher ${index * 2}`, initials: "ST", subjects: ["Y8 English"],
   timezone: "Australia/Melbourne", availability: "", load: 0, capacity: 10, acceptsStudents: true, note: "", availabilityWindows: [] }));
 
-function evidence(source: string) {
-  const items = Array.from({ length: 16 }, (_, index) => {
+function evidence(source: string, length: number) {
+  const items = Array.from({ length }, (_, index) => {
     const owner = index === 14 ? 0 : index;
     const common = { calendarId: `cal-${index}`, lessonDate: `${month}-${index === 14 ? "08" : "07"}`, timeTitle: "19:00-20:00", courseTitle: `Synthetic Course ${index}`, teamTitle: null };
     const teacher = { role: "primary", sourceTeacherId: `source-${owner}`, sourceTeacherName: `Synthetic Teacher ${owner}`, ...(index % 2
@@ -22,7 +22,27 @@ function evidence(source: string) {
     pageIndex: 0, pageCount: 1, publishedAt: "2026-10-01T00:00:00.000Z", dataThrough: "2026-09-30", provisional: false, items };
 }
 
-async function openPayroll(page: Page) {
+type Put = { entity: string; payload: { teacherId: string }[]; expectedVersion: number };
+
+type StateRow = { entity: string; payload: unknown[]; version: number };
+
+function putState(rows: StateRow[], body: Put, reject: (body: Put) => boolean | "lost") {
+  const row = rows.find((item) => item.entity === body.entity)!;
+  const failure = { status: 503, json: { error: "Synthetic save failure" } };
+  const verdict = reject(body);
+  if (verdict === true || body.expectedVersion !== row.version) return failure;
+  Object.assign(row, { payload: body.payload, version: row.version + 1 });
+  return verdict === "lost" ? failure : { json: { row } };
+}
+
+function readState(rows: StateRow[], query: URLSearchParams, snapshots: object) {
+  if (query.get("mode") === "versions") return { versions: rows };
+  const asked = query.get("entities")?.split(",");
+  return { rows: asked ? rows.filter((row) => asked.includes(row.entity)) : rows, ...snapshots };
+}
+
+async function openPayroll(page: Page, lessons = 16, rejectPut: (body: Put) => boolean | "lost" = () => true) {
+  const teachers = teacherList(lessons / 2);
   const state = { ...Object.fromEntries(entities.map((entity) => [entity, [] as unknown[]])), teachers };
   const versions = Object.fromEntries(entities.map((entity) => [entity, 1]));
   const snapshots = {
@@ -39,10 +59,12 @@ async function openPayroll(page: Page) {
       case "/api/demo-session": return route.fulfill({ json: { ok: true, user: "Nixon", role: "admin", mustChangePassword: false } });
       case "/api/nixon-session": return route.fulfill({ json: { ok: true } });
       case "/api/app-snapshot": return route.fulfill({ json: { ...state, versions, ...snapshots } });
-      case "/api/app-state": return route.fulfill({ json: url.searchParams.get("mode") === "versions" ? { versions: rows } : { rows, ...snapshots } });
+      case "/api/app-state":
+        if (route.request().method() === "PUT") return route.fulfill(putState(rows, route.request().postDataJSON(), rejectPut));
+        return route.fulfill({ json: readState(rows, url.searchParams, snapshots) });
       case "/api/audit": return route.fulfill({ json: { entries: [] } });
       case "/api/jiaowubao-open-api/completed-lessons":
-        return route.request().method() === "GET" ? route.fulfill({ json: evidence(url.searchParams.get("source")!) }) : route.fulfill({ status: 403, json: {} });
+        return route.request().method() === "GET" ? route.fulfill({ json: evidence(url.searchParams.get("source")!, lessons) }) : route.fulfill({ status: 403, json: {} });
       default: return route.fulfill({ status: 403, json: { error: "Unbound synthetic read" } });
     }
   });
@@ -190,6 +212,142 @@ test("one finished monthly sheet fills every matched teacher without saving", as
   await expect(first).toContainText("85.00");
   await page.getByRole("button", { name: "放弃修改" }).click();
   await expect(first.getByLabel("本月时薪", { exact: true })).toHaveValue("");
+  expect(errors).toEqual([]);
+});
+
+test("a large save keeps confirmed teachers and retries only the rest after a failure", async ({ page }) => {
+  const puts: Put[] = [];
+  const errors = await openPayroll(page, 36, (body) => body.entity !== "payroll" || puts.push(body) === 2);
+  const filled = teacherList(18).filter((teacher) => teacher.id !== "teacher-14");
+  await upload(page, workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings,
+    ...filled.map(({ id, name }, i) => [i + 1, name, `Synthetic Student ${id.slice(8)}`, 1, 40])]));
+  await page.getByRole("button", { name: "保存修改 (17)" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "已保存 15 位，其余 2 位未保存" })).toBeVisible();
+  await page.getByRole("button", { name: "保存修改 (2)" }).click();
+  await expect(page.getByRole("button", { name: "保存修改", exact: true })).toBeDisabled();
+  await expect(page.getByText("工作表已保存，锁定需另行确认")).toBeVisible();
+  expect(puts.map((put) => [put.payload.length, put.expectedVersion])).toEqual([[15, 1], [17, 2], [17, 2]]);
+  expect(new Set(puts[2]!.payload.map((row) => row.teacherId)).size).toBe(17);
+  await expect(page.locator('tbody[aria-label="Synthetic Teacher 0"]').getByLabel("Synthetic Student 0 明细时薪", { exact: true })).toHaveValue("40");
+  await expect(page.locator('tbody[aria-label="Synthetic Teacher 2"]').getByLabel("本月时薪", { exact: true })).toHaveValue("40");
+  expect(errors).toEqual([]);
+});
+
+const saveButton = (page: Page, left: number) => page.getByRole("button", { name: `保存修改 (${left})` });
+const wakePoll = (page: Page) => page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")); });
+
+// 33 teachers need three writes. The second write is stored, but its receipt is lost.
+async function openLostReceipt(page: Page) {
+  const puts: Put[] = [];
+  const errors = await openPayroll(page, 68, (body) => body.entity !== "payroll" || (puts.push(body) === 2 && "lost"));
+  const filled = teacherList(34).filter((teacher) => teacher.id !== "teacher-14");
+  await upload(page, workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings,
+    ...filled.map(({ id, name }, i) => [i + 1, name, `Synthetic Student ${id.slice(8)}`, 1, 40])]));
+  return { puts, errors };
+}
+
+async function expectThreeWrites(page: Page, puts: Put[]) {
+  await expect(page.getByText("工作表已保存，锁定需另行确认")).toBeVisible();
+  await expect(page.getByRole("button", { name: "保存修改", exact: true })).toBeDisabled();
+  expect(puts.map((put) => [put.payload.length, put.expectedVersion])).toEqual([[15, 1], [30, 2], [33, 3]]);
+}
+
+test("a lost receipt is settled by the next poll and only the unsent teachers stay unsaved", async ({ page }) => {
+  const { puts, errors } = await openLostReceipt(page);
+  let offline = true;
+  await page.route("**/api/app-state?*", (route) => offline ? route.fulfill({ status: 503, json: {} }) : route.fallback());
+  await saveButton(page, 33).click();
+  await expect(page.getByRole("alert").filter({ hasText: "已确认保存 15 位，15 位结果待确认，3 位未保存" })).toBeVisible();
+  offline = false;
+  await wakePoll(page);
+  await expect(page.getByRole("alert").filter({ hasText: "上一批已确认保存，其余 3 位未保存" })).toBeVisible();
+  await saveButton(page, 3).click();
+  await expectThreeWrites(page, puts);
+  expect(errors).toEqual([]);
+});
+
+test("a poll that overtakes the recovery read confirms the write and the save continues", async ({ page }) => {
+  const { puts, errors } = await openLostReceipt(page);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let reads = 0;
+  await page.route(/\/api\/app-state\?entities=/u, async (route) => {
+    if (puts.length !== 2 || ++reads > 1) return route.fallback();
+    await held;
+    return route.fulfill({ status: 503, json: {} });
+  });
+  await saveButton(page, 33).click();
+  await expect.poll(() => reads).toBe(1);
+  const polled = page.waitForResponse((response) => response.url().includes("/api/app-state?entities=") && response.ok());
+  await wakePoll(page);
+  await (await polled).finished();
+  await page.waitForTimeout(200);
+  release();
+  await expectThreeWrites(page, puts);
+  expect(errors).toEqual([]);
+});
+
+test("another administrator's newer version leaves the sent teachers unconfirmed, not unsaved", async ({ page }) => {
+  const { puts, errors } = await openLostReceipt(page);
+  await page.route(/\/api\/app-state\?entities=/u, (route) => {
+    if (puts.length !== 2) return route.fallback();
+    const payload = [...puts[1]!.payload, { ...puts[1]!.payload[0], id: "other-month", month: "2026-08" }];
+    return route.fulfill({ json: { rows: [{ entity: "payroll", payload, version: 4, updated_at: "2026-10-05T00:00:00.000Z", updated_by: "other" }] } });
+  });
+  await saveButton(page, 33).click();
+  await expect(page.getByRole("alert").filter({ hasText: "已确认保存 15 位，15 位结果待确认，3 位未保存" })).toBeVisible();
+  await expect(saveButton(page, 18)).toBeDisabled();
+  expect(puts).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test("the salary export opens again once the last lost receipt is confirmed", async ({ page }) => {
+  const puts: Put[] = [];
+  const errors = await openPayroll(page, 36, (body) => body.entity !== "payroll" || (puts.push(body) === 2 && "lost"));
+  const filled = teacherList(18).filter((teacher) => teacher.id !== "teacher-14");
+  await upload(page, workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings,
+    ...filled.map(({ id, name }, i) => [i + 1, name, `Synthetic Student ${id.slice(8)}`, 1, 40])]));
+  let offline = true;
+  await page.route("**/api/app-state?*", (route) => offline ? route.fulfill({ status: 503, json: {} }) : route.fallback());
+  await saveButton(page, 17).click();
+  await expect(page.getByRole("alert").filter({ hasText: "已确认保存 15 位，2 位结果待确认，0 位未保存" })).toBeVisible();
+  offline = false;
+  await wakePoll(page);
+  await expect(page.getByRole("button", { name: "保存修改", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "导出整月 Excel" }).click();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "确认导出工资表" }).click();
+  await download;
+  expect(puts).toHaveLength(2);
+  expect(errors).toEqual([]);
+});
+
+test("reopening the worksheet during a save keeps it locked until the save ends", async ({ page }) => {
+  const puts: Put[] = [];
+  const errors = await openPayroll(page, 36, (body) => body.entity !== "payroll" || puts.push(body) < 0);
+  const filled = teacherList(18).filter((teacher) => teacher.id !== "teacher-14");
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let waiting = false;
+  await page.route("**/api/app-state", async (route) => {
+    if (puts.length === 1 && route.request().postDataJSON()?.entity === "payroll") { waiting = true; await held; }
+    return route.fallback();
+  });
+  await upload(page, workbook([["2026年9月薪资统计表"], ["澳洲教师薪资"], headings,
+    ...filled.map(({ id, name }, i) => [i + 1, name, `Synthetic Student ${id.slice(8)}`, 1, 40])]));
+  await saveButton(page, 17).click();
+  await expect.poll(() => waiting).toBe(true);
+  await page.evaluate(() => { location.hash = "section=ava-calendar"; });
+  await expect(page.getByRole("region", { name: "教师薪资工作表" })).toBeHidden();
+  await page.goBack();
+  const rate = page.locator('tbody[aria-label="Synthetic Teacher 2"]').getByLabel("本月时薪", { exact: true });
+  await expect(rate).toBeVisible();
+  await expect(rate).not.toBeEditable();
+  release();
+  await expect(page.getByText("工作表已保存，锁定需另行确认")).toBeVisible();
+  await expect(rate).toBeEditable();
+  await expect(rate).toHaveValue("40");
+  expect(puts.map((put) => put.expectedVersion)).toEqual([1, 2]);
   expect(errors).toEqual([]);
 });
 

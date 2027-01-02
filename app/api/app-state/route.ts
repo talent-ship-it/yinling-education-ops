@@ -215,6 +215,8 @@ export async function PUT(request: NextRequest) {
         accessChanged,
       }, 409);
     }
+    const code = error instanceof OpsStoreError && /^[0-9A-Z]{5}$/u.test(error.code ?? "") ? error.code : "other";
+    console.error("app_state_save_failed", { payroll: body.entity === "payroll", code });
     const message = "共享数据保存失败。";
     return noStore({ error: message }, 503);
   }

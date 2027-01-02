@@ -30,8 +30,9 @@ type Props = {
   feed: JiaowubaoCompletedLessonFeed; rows: PayrollDisplayRow[]; teachers: PayrollTeacher[]; operator: string;
   history: PayrollRow[]; students: MasterStudent[];
   state: SheetState; stamp: string; setState: (state: SheetState) => void;
+  saving: boolean; error: string; setError: (text: string) => void;
   canExport: boolean; busy: boolean; exportSheet: (rates: SalaryRates, review: SalaryReview) => void;
-  save: (updater: (rows: PayrollRow[]) => PayrollRow[]) => Promise<void>;
+  save: (updater: (rows: PayrollRow[], part: Drafts) => PayrollRow[]) => Promise<void>;
   edit: (row: PayrollDisplayRow, options: { blocked: boolean }) => ReactNode; lock: (row: PayrollDisplayRow) => void;
   block: (row: PayrollDisplayRow) => string | null;
 };
@@ -590,7 +591,7 @@ function useRates() {
 }
 
 function useSheet(props: Props) {
-  const { feed, rows, teachers, history, students, state: { edits, stamp }, busy } = props;
+  const { feed, rows, teachers, history, students, state: { edits, stamp }, busy, saving, error, setError } = props;
   const source = JSON.stringify([feed.month, feed.revision, feed.projectionRevision, props.operator]);
   const refs = useReferences(feed.month, source);
   const roster = useRoster(feed, source);
@@ -600,12 +601,10 @@ function useSheet(props: Props) {
   const exchange = useRates();
   const { rates } = exchange;
   const [page, setPage] = useState(1);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
   const groups = useMemo(() => prepareGroups({ feed, rows, teachers, history, students }, refs.basis, roster.grades),
     [feed, rows, teachers, history, students, refs.basis, roster.grades]);
   const list = groups ?? [];
-  const stale = edits.size > 0 && stamp !== props.stamp;
+  const stale = !saving && edits.size > 0 && stamp !== props.stamp;
   const blocked = busy || saving || stale || refs.loading;
   const { matched, visible } = sheetViews(list, edits, rates, query, filter, focus);
   const pages = Math.max(1, Math.ceil(visible.length / perPage));
@@ -624,14 +623,10 @@ function useSheet(props: Props) {
   const save = async () => {
     if (blocked || !edits.size || !feed.revision || !feed.projectionRevision) return;
     const version = { month: feed.month, sourceRevision: feed.revision, sourceProjectionRevision: feed.projectionRevision, teacherRevisions: feed.teacherRevisions, operator: props.operator };
-    setSaving(true);
     try {
-      await props.save((current) => salaryChanges(list, edits, current, version));
-      reset();
+      await props.save((current, part) => salaryChanges(list, part, current, version));
     } catch (e) {
       setError(e instanceof Error ? e.message : "保存未完成，请重新核对。");
-    } finally {
-      setSaving(false);
     }
   };
   const uses = (currency: string) => list.some((g) => (edits.get(g.id) ?? g.draft)?.currency === currency);
@@ -699,7 +694,7 @@ function SheetToolbar({ ctx, props }: { ctx: ReturnType<typeof useSheet>; props:
 
 function SheetAlert({ stale, error, rateError }: { stale: boolean; error: string; rateError: string }) {
   if (!stale && !error && !rateError) return null;
-  return <p role="alert" className={styles.alert}>{stale ? "资料已更新。请先核对并放弃旧修改，再重新填写。" : error || rateError}</p>;
+  return <p role="alert" className={styles.alert}>{stale ? `${error}${error && " "}资料已更新。请先核对并放弃旧修改，再重新填写。` : error || rateError}</p>;
 }
 
 export default function PayrollSheet(props: Props) {

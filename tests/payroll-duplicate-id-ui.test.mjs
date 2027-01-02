@@ -7,7 +7,7 @@ const clientPath = new URL("../app/operations-client.tsx", import.meta.url);
 test("salary export uses committed summaries and blocks an unresolved write before download", async () => {
   const source = await readFile(clientPath, "utf8");
   const exportPath = source.slice(source.indexOf("const exportCurrentPayroll = async"), source.indexOf("downloadPayrollExcel({"));
-  assert.ok(source.includes("payrollWrites.commit(() => commitPayroll("));
+  assert.ok(source.includes("payrollWrites.commit((attempt) => commitPayroll("));
   assert.ok(source.includes("loadCommittedPayrollForExport(fetch, payrollVersionAtStart, payrollState)"));
   assert.ok(exportPath.includes("committed = await loadSalarySummaries(salaryExport, payrollVersionAtStart)"));
   assert.ok(exportPath.includes("payrollWrites.ready()"));
