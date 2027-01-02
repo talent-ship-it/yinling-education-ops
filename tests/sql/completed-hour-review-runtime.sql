@@ -177,8 +177,69 @@ begin
     format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
       'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','已锁定'))::text,2,'Nixon'),
     'jiaowubao_payroll_student_hours_unresolved');
+  -- An unlocked draft may keep the unknown branch, and may leave unresolved lessons out.
+  insert into internal.jiaowubao_completed_lesson_snapshot_schedule_events(run_id,calendar_id,event)
+    values(run_id,'C2',base_schedule || jsonb_build_object('calendarId','C2',
+      'teachers',jsonb_build_array(jsonb_build_object('role','primary','id','J1','name','Other Tutor','hours',1))));
+  begin
+    perform public.put_scoped_ops_state('synthetic-hour-secret','payroll',
+      jsonb_build_array(base_summary||jsonb_build_object('status','需核对')),2,'Nixon',null);
+    raise exception 'branchless_draft_saved';
+  exception when others then
+    if sqlerrm <> 'branchless_draft_saved' then raise; end if;
+  end;
+  -- Names match as in the app: case, width and repeated spaces do not count.
+  begin
+    update internal.jiaowubao_completed_lesson_snapshot_items
+      set item=jsonb_set(item,'{teachers,0,name}','"Other Tutor"'::jsonb);
+    perform internal.expect_hour_failure(format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+        'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','需核对'))::text,2,'Nixon'), 'jiaowubao_payroll_student_hours_unresolved');
+    update internal.jiaowubao_completed_lesson_snapshot_items
+      set item=jsonb_set(item,'{teachers,0,name}','" ＳＹＮＴＨＥＴＩＣ   tutor "'::jsonb);
+    delete from internal.jiaowubao_completed_lesson_snapshot_schedule_events where calendar_id='C2';
+    perform internal.expect_hour_failure(format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+        'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','已锁定'))::text,2,'Nixon'), 'jiaowubao_payroll_student_hours_unresolved');
+    execute format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+        'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','需核对'))::text,2,'Nixon');
+    raise exception 'branchless_draft_saved';
+  exception when others then
+    if sqlerrm <> 'branchless_draft_saved' then raise; end if;
+  end;
+  -- A second role with a conflicting identity does not hide the teacher's own resolved role.
+  begin
+    update internal.jiaowubao_completed_lesson_snapshot_items
+      set item=jsonb_set(item,'{teachers,1}','{"role":"assistant","id":"J1","name":"Other Tutor"}'::jsonb);
+    update internal.jiaowubao_completed_lesson_snapshot_schedule_events
+      set event=jsonb_set(event,'{teachers,1}','{"role":"assistant","id":"J1","name":"Other Tutor","hours":1}'::jsonb)
+      where calendar_id='C1';
+    delete from internal.jiaowubao_completed_lesson_snapshot_schedule_events where calendar_id='C2';
+    perform internal.expect_hour_failure(format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+        'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','已锁定'))::text,2,'Nixon'), 'jiaowubao_payroll_student_hours_unresolved');
+    execute format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+        'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','需核对'))::text,2,'Nixon');
+    raise exception 'branchless_draft_saved';
+  exception when others then
+    if sqlerrm <> 'branchless_draft_saved' then raise; end if;
+  end;
+  perform internal.expect_hour_failure(
+    format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+      'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','需核对','sourceHours',2))::text,2,'Nixon'),
+    'jiaowubao_payroll_source_unverified');
+  perform internal.expect_hour_failure(
+    format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+      'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','需核对','lines','[]'::jsonb))::text,2,'Nixon'),
+    'jiaowubao_payroll_student_hours_unresolved');
+  delete from internal.jiaowubao_completed_lesson_snapshot_schedule_events where calendar_id='C2';
+  perform internal.expect_hour_failure(
+    format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+      'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','已锁定'))::text,2,'Nixon'),
+    'jiaowubao_payroll_student_hours_unresolved');
   update internal.jiaowubao_completed_lesson_snapshot_items set item=base_lesson;
   update internal.jiaowubao_completed_lesson_snapshot_items set item=jsonb_set(item,'{courseTitle}','"English"'::jsonb);
+  perform internal.expect_hour_failure(
+    format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
+      'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','需核对'))::text,2,'Nixon'),
+    'jiaowubao_payroll_student_hours_unresolved');
   perform internal.expect_hour_failure(
     format('select public.put_scoped_ops_state(%L,%L,%L::jsonb,%s,%L,null)',
       'synthetic-hour-secret','payroll',jsonb_build_array(base_summary||jsonb_build_object('status','已锁定'))::text,2,'Nixon'),
