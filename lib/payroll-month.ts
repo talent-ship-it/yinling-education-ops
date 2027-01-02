@@ -53,11 +53,18 @@ export function createPayrollWriteGuard() {
   let pending: Promise<unknown> | undefined;
   let undoPending = false;
   let failed = false;
+  let attempts = 0;
   return {
     ready: () => !pending && !failed,
-    async commit<T>(save: () => Promise<T>, intent: "write" | "undo" = "write") {
+    idle: () => !pending,
+    /** Clears a failure once the server proves that same attempt was saved. */
+    confirm(attempt: number) {
+      if (!pending && attempt === attempts) failed = false;
+    },
+    async commit<T>(save: (attempt: number) => Promise<T>, intent: "write" | "undo" = "write") {
       if (pending && (intent !== "undo" || undoPending)) throw new Error("薪资正在保存，请稍后重试。");
-      const request = (pending ?? Promise.resolve()).then(save, (error: unknown) => {
+      const attempt = attempts += 1;
+      const request = (pending ?? Promise.resolve()).then(() => save(attempt), (error: unknown) => {
         if (error instanceof PayrollWriteConflict) throw error;
         throw new PayrollUndoDeferredError("上一笔薪资保存未确认，锁定尚未撤销。请核对后重试。");
       });

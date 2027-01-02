@@ -112,8 +112,8 @@ export async function recoverSharedStateAfterUnknownWrite<T>(input: Readonly<{
 }
 
 export function matchesCommittedSharedPayload(entity: string, actual: unknown, desired: unknown) {
-  if (entity !== "tasks") return JSON.stringify(actual) === JSON.stringify(desired);
-  const withoutNoteDates = (value: unknown) => Array.isArray(value)
+  if (entity !== "tasks" && entity !== "payroll") return JSON.stringify(actual) === JSON.stringify(desired);
+  const withoutNoteDates = (value: unknown) => entity === "tasks" && Array.isArray(value)
     ? value.map((task: unknown) => task && typeof task === "object" && !Array.isArray(task)
       ? Object.fromEntries(Object.entries(task).filter(([field]) => field !== "completionNoteUpdatedAt"))
       : task)
