@@ -393,6 +393,7 @@ import {
   recoverSharedStateAfterUnknownWrite,
   matchesCommittedSharedPayload,
   SHARED_STATE_REQUEST_TIMEOUT_MS,
+  sharedStateSaveTimeout,
   type SharedStateRow,
 } from "@/lib/shared-state-recovery";
 import {
@@ -1716,7 +1717,7 @@ function useSharedState<T>(
             expectedVersion: baseline.version,
             ...(scopeVersionsKey !== "null" ? { scopeVersions: JSON.parse(scopeVersionsKey) } : {}),
           }),
-        }, SHARED_STATE_REQUEST_TIMEOUT_MS);
+        }, sharedStateSaveTimeout(entity));
       const { response, body: receivedBody } = received;
       const body = receivedBody ?? {};
 

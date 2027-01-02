@@ -1,4 +1,10 @@
 export const SHARED_STATE_REQUEST_TIMEOUT_MS = 10_000;
+/** Payroll saves re-verify the whole month, so outlast the route's 60s maxDuration. */
+export const PAYROLL_SAVE_TIMEOUT_MS = 65_000;
+
+export function sharedStateSaveTimeout(entity: string) {
+  return entity === "payroll" ? PAYROLL_SAVE_TIMEOUT_MS : SHARED_STATE_REQUEST_TIMEOUT_MS;
+}
 
 export type SharedStateRow<T = unknown> = Readonly<{
   entity: string;

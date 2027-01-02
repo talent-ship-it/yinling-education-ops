@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
@@ -6,6 +7,8 @@ import {
   matchesCommittedSharedPayload,
   fetchWithTimeout,
   recoverSharedStateAfterUnknownWrite,
+  SHARED_STATE_REQUEST_TIMEOUT_MS,
+  sharedStateSaveTimeout,
   type SharedStateFetch,
   type SharedStateRow,
 } from "@/lib/shared-state-recovery";
@@ -41,6 +44,13 @@ test("generic PUT timeout aborts the request instead of leaving an optimistic wr
     /write timeout/,
   );
   assert.equal(aborted, true);
+});
+
+test("payroll saves outlast the server limit while other saves keep the short deadline", async () => {
+  const route = await readFile(new URL("../app/api/app-state/route.ts", import.meta.url), "utf8");
+  const serverLimitMs = Number(/export const maxDuration = (\d+);/u.exec(route)?.[1]) * 1_000;
+  assert.ok(sharedStateSaveTimeout("payroll") > serverLimitMs);
+  assert.equal(sharedStateSaveTimeout("tasks"), SHARED_STATE_REQUEST_TIMEOUT_MS);
 });
 
 test("JSON timeout remains active after response headers arrive", async () => {
