@@ -230,6 +230,8 @@ export const sqlRuntimeFixtures = Object.freeze([
     { kind: "sql", file: "supabase/migrations/20261001000200_completed_hour_review_evidence.sql" },
     { kind: "sql", file: "supabase/migrations/20261007000200_monthly_hours_automatic_refresh.sql" },
     { kind: "sql", file: "supabase/migrations/20261125000100_prioritize_current_completed_lessons.sql" },
+    { kind: "sql", file: "supabase/migrations/20270102064656_allow_branchless_payroll_drafts.sql" },
+    { kind: "sql", file: "supabase/migrations/20270102070840_speed_up_payroll_source_check.sql" },
     { kind: "sql", file: "tests/sql/monthly-hours-automatic-refresh-runtime.sql" },
   ] },
   { id: "jiaowubao-authority-projection-performance", source: "tests/sql/jiaowubao-authority-projection-performance-runtime.sql", steps: [
@@ -254,6 +256,8 @@ export const sqlRuntimeFixtures = Object.freeze([
       start: "create or replace function internal.student_import_ascii_latin_letters(",
       end: "create or replace function internal.student_import_jwb_annotation_relaxed_name_key(" },
     { kind: "sql", file: "supabase/migrations/20261001000200_completed_hour_review_evidence.sql" },
+    { kind: "sql", file: "supabase/migrations/20270102064656_allow_branchless_payroll_drafts.sql" },
+    { kind: "sql", file: "supabase/migrations/20270102070840_speed_up_payroll_source_check.sql" },
     { kind: "sql", file: "tests/sql/completed-hour-review-runtime.sql" },
   ] },
   { id: "booking-projection-atomic", source: "tests/sql/booking-projection-atomic-runtime.sql", steps: [
